@@ -1,11 +1,28 @@
+# One entry per product to watch.
+#
+# cpe            CPE 2.3 prefixes (start with "cpe:2.3:", end with ":"). Preferred match.
+# keywords       Whole-word fallback, used ONLY for CVEs NVD has not analyzed yet.
+# branches       Versions you run (8.3 means 8.3.x). Alerts need to overlap one of them.
+# feeds          Vendor RSS/Atom URLs (https only). Each feed is its own source.
+# service        Label shown in Slack so people know which service line is affected.
+#                These are defaults: edit them to match how your team talks.
+# verify_package Add the "verify against your installed package" note (backports).
+# require_cpe    Never use the keyword fallback (for names that appear in many CVEs).
+# kev_only       Alert only when the CVE is in CISA KEV. For products whose CVE volume
+#                is too high to watch by CVSS alone, such as the Linux kernel.
+#
+# Verify new CPE prefixes against NVD's CPE dictionary before relying on them.
 products:
+  # --- Hosting control panels and billing -----------------------------------
   - name: WHMCS
+    service: Billing and client area
     cpe:
       - "cpe:2.3:a:whmcs:whmcs:"
     keywords:
       - WHMCS
 
   - name: cPanel/WHM
+    service: cPanel hosting
     cpe:
       - "cpe:2.3:a:cpanel:cpanel:"
     keywords:
@@ -13,42 +30,85 @@ products:
       - WHM
 
   - name: Plesk
+    service: Plesk hosting
     cpe:
       - "cpe:2.3:a:plesk:plesk:"
     keywords:
       - Plesk
 
   - name: DirectAdmin
+    service: DirectAdmin hosting
     cpe:
       - "cpe:2.3:a:directadmin:directadmin:"
     keywords:
       - DirectAdmin
 
+  - name: Softaculous
+    service: Web app installer
+    cpe:
+      - "cpe:2.3:a:softaculous:softaculous:"
+    keywords:
+      - Softaculous
+
+  # --- Server OS and security tooling ---------------------------------------
   - name: CloudLinux
+    service: Server OS
     cpe:
       - "cpe:2.3:o:cloudlinux:cloudlinux:"
     keywords:
       - CloudLinux
 
   - name: Imunify360
+    service: Server security
     cpe:
       - "cpe:2.3:a:cloudlinux:imunify360:"
     keywords:
       - Imunify360
 
+  - name: Linux kernel
+    service: Server OS
+    kev_only: true
+    cpe:
+      - "cpe:2.3:o:linux:linux_kernel:"
+    keywords:
+      - Linux Kernel
+
+  - name: glibc
+    service: Server OS
+    require_cpe: true
+    cpe:
+      - "cpe:2.3:a:gnu:glibc:"
+    keywords:
+      - glibc
+
+  - name: OpenSSL
+    service: Server OS
+    require_cpe: true
+    cpe:
+      - "cpe:2.3:a:openssl:openssl:"
+    keywords:
+      - OpenSSL
+
+  - name: OpenSSH
+    service: Server OS
+    require_cpe: true
+    cpe:
+      - "cpe:2.3:a:openbsd:openssh:"
+    keywords:
+      - OpenSSH
+
+  # --- Web stack ------------------------------------------------------------
   - name: LiteSpeed
+    service: Web stack
     cpe:
       - "cpe:2.3:a:litespeedtech:litespeed_web_server:"
     keywords:
       - LiteSpeed
 
-  - name: Softaculous
-    cpe:
-      - "cpe:2.3:a:softaculous:softaculous:"
-    keywords:
-      - Softaculous
-
   - name: PHP
+    service: Web stack
+    verify_package: true
+    require_cpe: true
     cpe:
       - "cpe:2.3:a:php:php:"
     keywords:
@@ -62,6 +122,8 @@ products:
       - https://www.php.net/feed.atom
 
   - name: Apache HTTP Server
+    service: Web stack
+    verify_package: true
     cpe:
       - "cpe:2.3:a:apache:http_server:"
     keywords:
@@ -70,7 +132,11 @@ products:
     branches:
       - "2.4"
 
+  # --- Databases and caches -------------------------------------------------
   - name: MySQL
+    service: Databases
+    verify_package: true
+    require_cpe: true
     cpe:
       - "cpe:2.3:a:oracle:mysql:"
     keywords:
@@ -80,6 +146,9 @@ products:
       - "9.0"
 
   - name: MariaDB
+    service: Databases
+    verify_package: true
+    require_cpe: true
     cpe:
       - "cpe:2.3:a:mariadb:mariadb:"
     keywords:
@@ -89,3 +158,58 @@ products:
       - "10.11"
       - "11.4"
       - "11.8"
+
+  - name: Redis
+    service: Caching
+    require_cpe: true
+    cpe:
+      - "cpe:2.3:a:redis:redis:"
+      - "cpe:2.3:a:redislabs:redis:"
+    keywords:
+      - Redis
+
+  - name: Memcached
+    service: Caching
+    require_cpe: true
+    cpe:
+      - "cpe:2.3:a:memcached:memcached:"
+    keywords:
+      - Memcached
+
+  # --- Mail -----------------------------------------------------------------
+  - name: Exim
+    service: Mail
+    cpe:
+      - "cpe:2.3:a:exim:exim:"
+    keywords:
+      - Exim
+
+  - name: Dovecot
+    service: Mail
+    cpe:
+      - "cpe:2.3:a:dovecot:dovecot:"
+    keywords:
+      - Dovecot
+
+  # --- Virtualization and network -------------------------------------------
+  - name: SolusVM
+    service: VPS
+    cpe:
+      - "cpe:2.3:a:solusvm:solusvm:"
+      - "cpe:2.3:a:soluslabs:solusvm:"
+    keywords:
+      - SolusVM
+
+  - name: Cisco IOS XE
+    service: Network
+    cpe:
+      - "cpe:2.3:o:cisco:ios_xe:"
+    keywords:
+      - IOS XE
+
+  - name: Cisco NX-OS
+    service: Network
+    cpe:
+      - "cpe:2.3:o:cisco:nx-os:"
+    keywords:
+      - NX-OS

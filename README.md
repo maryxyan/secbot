@@ -1,61 +1,154 @@
 # secbot
 
-`secbot` watches the NVD, CISA Known Exploited Vulnerabilities catalog, and
-optional vendor RSS/Atom feeds for actionable security advisories, then posts
-at most 10 new alerts to Slack every two hours.
+`secbot` watches the NVD, the CISA Known Exploited Vulnerabilities (KEV) catalog,
+FIRST's EPSS scores and optional vendor RSS/Atom feeds for security advisories that
+affect the products you run, then posts at most 10 new alerts per run to Slack.
+It is built to stay quiet: every post should be something you need to act on.
 
-## Behavior
+## What it alerts on
 
-- Alerts on CVSS 7.0+, CISA KEV entries, or vendor-labeled security/urgent releases.
-- Uses CPE matching first and configured keywords as a fallback.
-- Filters PHP, Apache, MySQL, and MariaDB advisories to configured branches.
-- Silently seeds each source on its first successful run.
-- Deduplicates by CVE/product or vendor advisory identifier in SQLite.
-- Adds a package-verification note for Apache, PHP, MySQL, and MariaDB.
-- Logs source failures and alerts after three consecutive failures.
+An advisory is posted when it affects a configured product **and** at least one of:
 
-## Installation
+- CVSS 7.0 or higher (v4.0, then v3.1, v3.0, v2 are tried in that order),
+- it is in CISA KEV (actively exploited),
+- a vendor feed labels the release as security or urgent,
+- CVSS is 4.0-6.9 but EPSS says exploitation is likely (50% or more).
+
+CVEs that NVD has not scored yet are held back and alerted once they are scored, so
+there is never a "not scored" alert for NVD. KEV and vendor feeds cover anything
+actively exploited in the meantime.
+
+Alerts also appear a second time, marked **UPDATE**, when a CVE we already reported
+is added to KEV or is rescored up to Critical (9.0+).
+
+## How matching works
+
+- **CPE first.** NVD says which products a CVE affects. If NVD lists products and
+  yours is not one of them, it is not a match, even if the text says "PHP".
+- **Keywords are a fallback** for CVEs NVD has not analyzed yet, and match whole
+  words only (`WHM` does not match `WHMCS`). Products with `require_cpe: true` never
+  use the fallback.
+- **Branches.** PHP, Apache, MySQL and MariaDB alert only when the affected range
+  overlaps a branch you run (`8.3` means any 8.3.x).
+- **KEV** is matched on vendor and product names only, not on descriptions.
+- One CVE that hits several products is posted once, listing every product.
+
+## Install
+
+Run it as an unprivileged user, scheduled by a systemd timer:
 
 ```bash
-sudo mkdir -p /opt/secbot
-sudo chown "$USER":"$USER" /opt/secbot
+sudo useradd --system --home /opt/secbot --shell /usr/sbin/nologin secbot
+sudo git clone https://github.com/maryxyan/secbot /opt/secbot
+sudo chown -R secbot:secbot /opt/secbot
 cd /opt/secbot
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-cp .env.example .env
-chmod 600 .env
+sudo -u secbot python3 -m venv .venv
+sudo -u secbot .venv/bin/pip install -r requirements.txt
+sudo -u secbot cp .env.example .env
+sudo chmod 600 .env
 ```
 
-Set `SLACK_WEBHOOK_URL` and, optionally, `NVD_API_KEY` in `.env`. Never commit
-`.env`. Review `products.yaml` and narrow the branch lists to the versions you
-run. Add vendor RSS/Atom URLs under each product's `feeds` list.
+Edit `.env`: set `SLACK_WEBHOOK_URL`, and ideally `NVD_API_KEY` (free; it makes NVD
+queries about ten times faster). Set `HEARTBEAT_URL` if you use a monitor such as
+Healthchecks.io. **Never commit `.env`**; treat the webhook URL as a password.
 
-## Run
+Review `products.yaml` and narrow the branch lists to what you actually run, then:
 
 ```bash
-.venv/bin/python secbot.py --dry-run
-.venv/bin/python secbot.py
+sudo cp deploy/secbot.service deploy/secbot.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now secbot.timer
 ```
 
-The first dry run seeds source state and prints no alerts. The first live run
-also posts nothing old. Run the dry run with a fresh database to inspect alerts:
+The timer runs every two hours with a small random delay. Logs go to the journal and
+to `secbot.log` (rotated at 1 MB, 5 files kept). If you prefer cron, run the same
+command as the `secbot` user, for example
+`7 */2 * * * cd /opt/secbot && .venv/bin/python secbot.py`.
+
+## Run by hand
 
 ```bash
-.venv/bin/python secbot.py --dry-run --db /tmp/secbot-preview.db
+.venv/bin/python secbot.py --dry-run                  # preview, posts nothing
+.venv/bin/python secbot.py --dry-run --include-seed   # also show first-run items
+.venv/bin/python secbot.py                            # live run
 ```
 
-Schedule a live run every two hours:
-
-```cron
-0 */2 * * * cd /opt/secbot && /opt/secbot/.venv/bin/python /opt/secbot/secbot.py >>/opt/secbot/secbot.log 2>&1
-```
+**A dry run never writes `seen.db`.** It works on an in-memory copy, so you can run it
+as often as you like. On the very first run each source is seeded silently (nothing old
+is posted); `--include-seed` shows what would have been seeded.
 
 ## Configuration
 
-`products.yaml` contains CPE prefixes, keyword fallbacks, supported branches,
-and optional vendor feed URLs. CPE matching is preferred; keywords can produce
-false positives, so keep them specific. Vendor feeds are only alerted when an
-entry contains `security`, `vulnerab`, `urgent`, `patch`, or `cve`.
+`products.yaml` documents every field at the top of the file. The ones worth knowing:
 
-The bot stores `seen.db` and source state in SQLite. Back up `seen.db` before
-moving the installation, and keep it writable by the service account.
+| Field | Purpose |
+|---|---|
+| `cpe` | CPE 2.3 prefixes (preferred match) |
+| `keywords` | Whole-word fallback for unanalyzed CVEs |
+| `branches` | Versions you run; alerts must overlap one |
+| `feeds` | Vendor RSS/Atom URLs (https only); each feed is its own source |
+| `service` | Label shown in Slack (which service line is affected) |
+| `verify_package` | Adds the "verify against your installed package" note |
+| `require_cpe` | Disable the keyword fallback for ambiguous names |
+| `kev_only` | Alert only for KEV (for example the Linux kernel, whose CVE volume is too high to watch by CVSS) |
+
+The file is validated on startup: unknown fields, duplicate names, malformed CPE
+prefixes and non-https feeds stop the run with a clear message instead of silently
+matching nothing. Thresholds (`CVSS_THRESHOLD`, `EPSS_RESCUE_THRESHOLD`,
+`MAX_POSTS`, `MAX_CVE_AGE_DAYS`) are constants at the top of `secbot.py`.
+
+## Reliability
+
+- **No lost alerts.** A source's time window only advances after Slack accepts the
+  message. If a post fails, the next run retries the same advisories.
+- **No overlapping runs.** A lock file stops two runs writing `seen.db` at once.
+- **Retries.** HTTP requests retry with backoff; Slack posts honour `Retry-After`.
+  NVD results are paged and rate-limited.
+- **Isolated sources.** Every vendor feed, KEV and NVD fail independently. After three
+  failed runs in a row a source posts one Slack alert (once per outage).
+- **Best-effort EPSS.** If FIRST is down, alerts still go out without it.
+- **Heartbeat.** With `HEARTBEAT_URL` set, each completed run pings it. Alert on a
+  *missing* ping and you will know if cron, the timer or the server dies.
+- **Safe text.** Feed and CVE text is escaped, so it cannot `@channel` your team or
+  inject links. Error messages never contain the webhook URL.
+- **Back up `seen.db`.** If it is lost, sources re-seed silently, and anything
+  published in the gap is missed.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The fixtures in `tests/fixtures/` are hand-written to match the NVD 2.0, KEV and Atom
+formats. After deploying, replace them with real captures so format changes are
+caught:
+
+```bash
+curl -s "https://services.nvd.nist.gov/rest/json/cves/2.0?cpeName=cpe:2.3:a:php:php:8.3.14:*:*:*:*:*:*:*&resultsPerPage=3" > tests/fixtures/nvd_page.json
+curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json > tests/fixtures/kev.json
+```
+
+(Real captures will contain different CVEs, so update the expected IDs in
+`tests/test_secbot.py` when you swap them in.)
+
+## Known limits
+
+- **Slack webhooks cannot thread.** UPDATE alerts are separate messages. Threads need a
+  Slack app with a bot token (`chat.postMessage`), which is a possible future change.
+- **Backports.** CloudLinux, cPanel EasyApache and distro packages are often patched
+  without a version bump, so "Fixed in" is a hint and not proof. Check the package
+  changelog.
+- **Version filtering uses the branches in `products.yaml`**, not the versions on each
+  server.
+- **Cisco IOS XE and NX-OS** have a high CVE volume and many CVEs are for features
+  you may not use. Watch the noise for a week and tune.
+
+## Roadmap
+
+Not built yet, in rough priority order: per-server `inventory.yaml` so alerts match real
+installed versions; vendor feeds for cPanel, WHMCS, CloudLinux/Imunify360, LiteSpeed,
+Softaculous and Cisco PSIRT (add the verified URLs under each product's `feeds`);
+acknowledge buttons and reminders via a Slack app; a CVE.org/Vulnrichment fallback
+when NVD is down; splitting sources into plugin modules; a notifier interface for
+email or PagerDuty. See `docs/RUNBOOK.md` for operations.

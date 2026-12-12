@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>PHP.net</title>
+  <id>https://www.php.net/feed.atom</id>
+  <updated>2026-12-10T00:00:00Z</updated>
+  <entry>
+    <title>PHP 8.3.15 Released!</title>
+    <id>https://www.php.net/releases/8_3_15.php</id>
+    <link href="https://www.php.net/releases/8_3_15.php"/>
+    <published>2026-12-10T08:00:00Z</published>
+    <updated>2026-12-10T08:00:00Z</updated>
+    <summary>This is a security release. All PHP 8.3 users are encouraged to upgrade &lt;!channel&gt;.</summary>
+  </entry>
+  <entry>
+    <title>PHP Conference 2027 announced</title>
+    <id>https://www.php.net/conferences/2027</id>
+    <link href="https://www.php.net/conferences/2027"/>
+    <published>2026-12-09T08:00:00Z</published>
+    <updated>2026-12-09T08:00:00Z</updated>
+    <summary>We will patch together a great schedule.</summary>
+  </entry>
+  <entry>
+    <title>Old security release</title>
+    <id>https://www.php.net/releases/old.php</id>
+    <link href="https://www.php.net/releases/old.php"/>
+    <published>2025-01-01T08:00:00Z</published>
+    <updated>2025-01-01T08:00:00Z</updated>
+    <summary>Security fixes from long ago.</summary>
+  </entry>
+</feed>

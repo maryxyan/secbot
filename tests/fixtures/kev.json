@@ -1,0 +1,10 @@
+{
+  "title": "CISA Catalog of Known Exploited Vulnerabilities",
+  "vulnerabilities": [
+    {"cveID": "CVE-2026-2001", "vendorProject": "PHP Group", "product": "PHP", "vulnerabilityName": "PHP-CGI Argument Injection Vulnerability", "dateAdded": "2026-12-11", "shortDescription": "PHP-CGI contains an argument injection vulnerability."},
+    {"cveID": "CVE-2026-2002", "vendorProject": "Juniper", "product": "Junos OS", "vulnerabilityName": "Junos OS Vulnerability", "dateAdded": "2026-12-11", "shortDescription": "Junos OS flaw."},
+    {"cveID": "CVE-2026-2003", "vendorProject": "Acme", "product": "Widget", "vulnerabilityName": "Acme Widget Vulnerability", "dateAdded": "2026-12-11", "shortDescription": "Widget ships with a bundled PHP interpreter and cPanel plugin."},
+    {"cveID": "CVE-2026-2004", "vendorProject": "Linux", "product": "Kernel", "vulnerabilityName": "Linux Kernel Privilege Escalation", "dateAdded": "2026-12-11", "shortDescription": "Local privilege escalation in the Linux kernel."},
+    {"cveID": "CVE-2020-0001", "vendorProject": "PHP Group", "product": "PHP", "vulnerabilityName": "Old PHP entry", "dateAdded": "2020-01-01", "shortDescription": "Ancient."}
+  ]
+}

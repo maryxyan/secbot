@@ -1,0 +1,91 @@
+{
+  "resultsPerPage": 5,
+  "startIndex": 0,
+  "totalResults": 5,
+  "vulnerabilities": [
+    {
+      "cve": {
+        "id": "CVE-2026-1001",
+        "vulnStatus": "Analyzed",
+        "published": "2026-12-01T10:00:00.000",
+        "descriptions": [{"lang": "en", "value": "Remote code execution in PHP's FPM handler."}],
+        "metrics": {
+          "cvssMetricV31": [
+            {"type": "Primary", "cvssData": {"version": "3.1", "baseScore": 9.8, "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}}
+          ]
+        },
+        "configurations": [
+          {"nodes": [{"operator": "OR", "cpeMatch": [
+            {"vulnerable": true, "criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*", "versionStartIncluding": "8.3.0", "versionEndExcluding": "8.3.15"}
+          ]}]}
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-1002",
+        "vulnStatus": "Analyzed",
+        "published": "2026-12-02T10:00:00.000",
+        "descriptions": [{"lang": "en", "value": "Acme Gallery plugin allows PHP object injection via a crafted request."}],
+        "metrics": {
+          "cvssMetricV31": [
+            {"type": "Primary", "cvssData": {"version": "3.1", "baseScore": 8.8, "vectorString": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"}}
+          ]
+        },
+        "configurations": [
+          {"nodes": [{"operator": "OR", "cpeMatch": [
+            {"vulnerable": true, "criteria": "cpe:2.3:a:acme:gallery:*:*:*:*:*:wordpress:*:*", "versionEndExcluding": "2.0"}
+          ]}]}
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-1003",
+        "vulnStatus": "Analyzed",
+        "published": "2026-12-03T10:00:00.000",
+        "descriptions": [{"lang": "en", "value": "Authentication bypass in cPanel & WHM."}],
+        "metrics": {
+          "cvssMetricV40": [
+            {"type": "Secondary", "cvssData": {"version": "4.0", "baseScore": 8.7, "vectorString": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"}}
+          ],
+          "cvssMetricV31": [
+            {"type": "Primary", "cvssData": {"version": "3.1", "baseScore": 7.5, "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"}}
+          ]
+        },
+        "configurations": [
+          {"nodes": [{"operator": "OR", "cpeMatch": [
+            {"vulnerable": true, "criteria": "cpe:2.3:a:cpanel:cpanel:*:*:*:*:*:*:*:*", "versionEndExcluding": "11.126.0.12"}
+          ]}]}
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-1004",
+        "vulnStatus": "Awaiting Analysis",
+        "published": "2026-12-04T10:00:00.000",
+        "descriptions": [{"lang": "en", "value": "Privilege escalation in Plesk Obsidian."}],
+        "metrics": {}
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-1005",
+        "vulnStatus": "Analyzed",
+        "published": "2026-12-05T10:00:00.000",
+        "descriptions": [{"lang": "en", "value": "Information disclosure in PHP."}],
+        "metrics": {
+          "cvssMetricV31": [
+            {"type": "Primary", "cvssData": {"version": "3.1", "baseScore": 5.3, "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"}}
+          ]
+        },
+        "configurations": [
+          {"nodes": [{"operator": "OR", "cpeMatch": [
+            {"vulnerable": true, "criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*", "versionStartIncluding": "8.4.0", "versionEndExcluding": "8.4.3"}
+          ]}]}
+        ]
+      }
+    }
+  ]
+}

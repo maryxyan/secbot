@@ -4,6 +4,11 @@
 from __future__ import annotations
 
 import argparse
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
 import hashlib
 import html
 import logging
@@ -11,14 +16,19 @@ import os
 import re
 import sqlite3
 import sys
-from dataclasses import dataclass
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import feedparser
 import requests
 import yaml
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -26,10 +36,64 @@ KEV_URL = (
     "https://www.cisa.gov/sites/default/files/feeds/"
     "known_exploited_vulnerabilities.json"
 )
-USER_AGENT = "secbot/1.0 (+security-advisory-monitor)"
+EPSS_URL = "https://api.first.org/data/v1/epss"
+USER_AGENT = "secbot/2.0 (+security-advisory-monitor)"
+
 MAX_POSTS = 10
 SOURCE_FAILURE_THRESHOLD = 3
 DEFAULT_LOOKBACK_DAYS = 30
+WINDOW_OVERLAP = timedelta(hours=1)
+NVD_MAX_WINDOW = timedelta(days=119)  # NVD rejects ranges over 120 days.
+MAX_CVE_AGE_DAYS = 90  # Ignore old CVEs that NVD merely re-analyzed.
+
+CVSS_THRESHOLD = 7.0
+CRITICAL_THRESHOLD = 9.0
+EPSS_RESCUE_THRESHOLD = 0.5  # Alert on CVSS 4.0-6.9 when exploit odds are high.
+EPSS_RESCUE_MIN_CVSS = 4.0
+
+SUMMARY_LIMIT = 500
+TITLE_LIMIT = 150
+SLACK_ATTEMPTS = 3
+
+SECURITY_PATTERN = re.compile(
+    r"security|vulnerab|urgent|\bcve-\d{4}-\d{4,}", re.IGNORECASE
+)
+PRODUCT_FIELDS = {
+    "name",
+    "cpe",
+    "keywords",
+    "branches",
+    "feeds",
+    "service",
+    "verify_package",
+    "require_cpe",
+    "kev_only",
+}
+BRANCH_PATTERN = re.compile(r"^\d+(\.\d+)*$")
+
+_sleep = time.sleep
+
+
+def build_session() -> requests.Session:
+    """HTTP session that retries idempotent requests with backoff."""
+    retry = Retry(
+        total=4,
+        connect=4,
+        read=3,
+        backoff_factor=2,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET"}),
+        respect_retry_after_header=True,
+    )
+    session = requests.Session()
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers["User-Agent"] = USER_AGENT
+    return session
+
+
+SESSION = build_session()
 
 
 @dataclass(frozen=True)
@@ -39,6 +103,10 @@ class Product:
     keywords: tuple[str, ...]
     branches: tuple[str, ...] = ()
     feeds: tuple[str, ...] = ()
+    service: str = ""
+    verify_package: bool = False
+    require_cpe: bool = False
+    kev_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,16 +122,37 @@ class Advisory:
     in_kev: bool = False
     vendor_security: bool = False
     verify_installed_package: bool = False
+    epss: float | None = None
+    vector: str = ""
+    fixed_in: tuple[str, ...] = ()
+    service: str = ""
+    update_reason: str = ""
 
 
 @dataclass(frozen=True)
 class Match:
     product: Product
     affected: bool
+    fixed_in: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Source:
+    name: str
+    fetch: Callable[[datetime, datetime], list[Advisory]]
 
 
 class SourceError(RuntimeError):
     """A source could not be fetched or parsed."""
+
+
+class AlreadyRunning(RuntimeError):
+    """Another secbot process holds the lock."""
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
 
 
 def load_env(path: Path) -> None:
@@ -89,25 +178,69 @@ def load_products(path: Path) -> tuple[Product, ...]:
         raise ValueError("products.yaml must contain a non-empty products list")
 
     products: list[Product] = []
+    names: set[str] = set()
     for item in raw_products:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
             raise ValueError("each product requires a name")
+        name = item["name"]
+        unknown = sorted(set(item) - PRODUCT_FIELDS)
+        if unknown:
+            raise ValueError(f"{name}: unknown field(s): {', '.join(unknown)}")
+        if name.lower() in names:
+            raise ValueError(f"{name}: duplicate product name")
+        names.add(name.lower())
+
         for field in ("cpe", "keywords", "branches", "feeds"):
             values = item.get(field, []) or []
             if not isinstance(values, list) or not all(
                 isinstance(value, str) for value in values
             ):
-                raise ValueError(f"{item['name']}: {field} must be a list of strings")
+                raise ValueError(f"{name}: {field} must be a list of strings")
+        for flag in ("verify_package", "require_cpe", "kev_only"):
+            if not isinstance(item.get(flag, False), bool):
+                raise ValueError(f"{name}: {flag} must be true or false")
+        service = item.get("service", "") or ""
+        if not isinstance(service, str):
+            raise ValueError(f"{name}: service must be a string")
+
+        cpe = tuple(item.get("cpe", []) or [])
+        keywords = tuple(item.get("keywords", []) or [])
+        branches = tuple(item.get("branches", []) or [])
+        feeds = tuple(item.get("feeds", []) or [])
+        for prefix in cpe:
+            if not (prefix.startswith("cpe:2.3:") and prefix.endswith(":")):
+                raise ValueError(
+                    f"{name}: cpe prefix {prefix!r} must start with 'cpe:2.3:' "
+                    "and end with ':'"
+                )
+        for branch in branches:
+            if not BRANCH_PATTERN.match(branch):
+                raise ValueError(f"{name}: branch {branch!r} must look like 8.3")
+        for feed in feeds:
+            if not feed.startswith("https://"):
+                raise ValueError(f"{name}: feed {feed!r} must use https://")
+        if not cpe and not keywords:
+            raise ValueError(f"{name}: needs at least one cpe prefix or keyword")
+
         products.append(
             Product(
-                name=item["name"],
-                cpe_prefixes=tuple(item.get("cpe", []) or []),
-                keywords=tuple(item.get("keywords", []) or []),
-                branches=tuple(item.get("branches", []) or []),
-                feeds=tuple(item.get("feeds", []) or []),
+                name=name,
+                cpe_prefixes=cpe,
+                keywords=keywords,
+                branches=branches,
+                feeds=feeds,
+                service=service.strip(),
+                verify_package=item.get("verify_package", False),
+                require_cpe=item.get("require_cpe", False),
+                kev_only=item.get("kev_only", False),
             )
         )
     return tuple(products)
+
+
+# --------------------------------------------------------------------------
+# Time and version helpers
+# --------------------------------------------------------------------------
 
 
 def parse_timestamp(value: str | None) -> datetime:
@@ -129,31 +262,53 @@ def version_key(value: str) -> tuple[int, ...]:
     return tuple(int(number) for number in numbers) or (0,)
 
 
+def compare_tuples(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    width = max(len(left), len(right))
+    left += (0,) * (width - len(left))
+    right += (0,) * (width - len(right))
+    return (left > right) - (left < right)
+
+
 def compare_versions(left: str, right: str) -> int:
-    left_parts = version_key(left)
-    right_parts = version_key(right)
-    width = max(len(left_parts), len(right_parts))
-    left_parts += (0,) * (width - len(left_parts))
-    right_parts += (0,) * (width - len(right_parts))
-    return (left_parts > right_parts) - (left_parts < right_parts)
+    return compare_tuples(version_key(left), version_key(right))
 
 
-def version_in_range(
+def branch_bounds(branch: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """A branch such as 8.3 covers versions from 8.3.0 up to, not including, 8.4."""
+    low = version_key(branch)
+    high = low[:-1] + (low[-1] + 1,)
+    return low, high
+
+
+def version_in_branch(version: str, branch: str) -> bool:
+    low, high = branch_bounds(branch)
+    key = version_key(version)
+    return compare_tuples(key, low) >= 0 and compare_tuples(key, high) < 0
+
+
+def branch_overlaps(
     branch: str,
     start_including: str | None = None,
     start_excluding: str | None = None,
     end_including: str | None = None,
     end_excluding: str | None = None,
 ) -> bool:
-    if start_including and compare_versions(branch, start_including) < 0:
+    """True when any version of the branch can fall inside the affected range."""
+    low, high = branch_bounds(branch)
+    if end_excluding and compare_tuples(version_key(end_excluding), low) <= 0:
         return False
-    if start_excluding and compare_versions(branch, start_excluding) <= 0:
+    if end_including and compare_tuples(version_key(end_including), low) < 0:
         return False
-    if end_including and compare_versions(branch, end_including) > 0:
+    if start_including and compare_tuples(version_key(start_including), high) >= 0:
         return False
-    if end_excluding and compare_versions(branch, end_excluding) >= 0:
+    if start_excluding and compare_tuples(version_key(start_excluding), high) >= 0:
         return False
     return True
+
+
+# --------------------------------------------------------------------------
+# Product matching
+# --------------------------------------------------------------------------
 
 
 def cpe_matches_prefix(criteria: str, prefixes: Sequence[str]) -> bool:
@@ -175,89 +330,143 @@ def collect_cpe_matches(node: Any) -> Iterable[dict[str, Any]]:
             yield from collect_cpe_matches(item)
 
 
+def keyword_matches(keyword: str, text: str) -> bool:
+    """Whole-word match, so WHM does not hit WHMCS and PHP does not hit phpMyAdmin."""
+    pattern = r"(?<![A-Za-z0-9])" + re.escape(keyword) + r"(?![A-Za-z0-9])"
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def item_overlaps_branches(item: dict[str, Any], branches: Sequence[str]) -> bool:
+    parts = str(item.get("criteria", "")).split(":")
+    version = parts[5] if len(parts) > 5 else "*"
+    if version not in {"*", "-"}:
+        return any(version_in_branch(version, branch) for branch in branches)
+    return any(
+        branch_overlaps(
+            branch,
+            item.get("versionStartIncluding"),
+            item.get("versionStartExcluding"),
+            item.get("versionEndIncluding"),
+            item.get("versionEndExcluding"),
+        )
+        for branch in branches
+    )
+
+
+def fixed_versions(items: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    found = {
+        str(item["versionEndExcluding"])
+        for item in items
+        if item.get("versionEndExcluding")
+    }
+    return tuple(sorted(found, key=version_key))
+
+
 def match_product(
     product: Product,
     text: str,
     configurations: Any,
+    allow_keywords: bool = True,
 ) -> Match:
-    lowered = text.lower()
-    keyword_match = bool(
-        product.keywords and any(keyword.lower() in lowered for keyword in product.keywords)
-    )
-    cpe_matches = [
+    """Decide whether a CVE affects a product.
+
+    CPE data wins. Keywords are only a fallback for CVEs that NVD has not
+    analyzed yet (no configurations at all). Once NVD lists affected products,
+    a CVE that does not name this product is not a match, which keeps plugin
+    CVEs that merely mention "PHP" out of the channel.
+    """
+    all_items = list(collect_cpe_matches(configurations))
+    cpe_items = [
         item
-        for item in collect_cpe_matches(configurations)
-        if cpe_matches_prefix(str(item.get("criteria", "")), product.cpe_prefixes)
+        for item in all_items
+        if item.get("vulnerable", True)
+        and cpe_matches_prefix(str(item.get("criteria", "")), product.cpe_prefixes)
     ]
-    if not cpe_matches and not keyword_match:
-        return Match(product=product, affected=False)
+    if not cpe_items:
+        if all_items:
+            return Match(product=product, affected=False)
+        keyword = allow_keywords and any(
+            keyword_matches(word, text) for word in product.keywords
+        )
+        return Match(product=product, affected=bool(keyword))
 
     if not product.branches:
-        return Match(product=product, affected=True)
+        return Match(product=product, affected=True, fixed_in=fixed_versions(cpe_items))
 
-    affected = False
-    for item in cpe_matches:
-        criteria = str(item.get("criteria", ""))
-        criteria_version = criteria.split(":")[5] if len(criteria.split(":")) > 5 else "*"
-        if criteria_version not in {"*", "-"}:
-            if any(
-                version_in_range(branch, start_including=criteria_version)
-                and version_in_range(branch, end_including=criteria_version)
-                for branch in product.branches
-            ):
-                affected = True
-                break
-            continue
-        if any(
-            version_in_range(
-                branch,
-                item.get("versionStartIncluding"),
-                item.get("versionStartExcluding"),
-                item.get("versionEndIncluding"),
-                item.get("versionEndExcluding"),
-            )
-            for branch in product.branches
-        ):
-            affected = True
-            break
+    relevant = [
+        item for item in cpe_items if item_overlaps_branches(item, product.branches)
+    ]
+    if not relevant:
+        return Match(product=product, affected=False)
+    return Match(product=product, affected=True, fixed_in=fixed_versions(relevant))
 
-    if not cpe_matches:
-        affected = True
-    return Match(product=product, affected=affected)
+
+# --------------------------------------------------------------------------
+# CVSS helpers
+# --------------------------------------------------------------------------
+
+CVSS_KEYS = ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2")
 
 
 def english_description(cve: dict[str, Any]) -> str:
-    descriptions = cve.get("descriptions", [])
-    for description in descriptions:
+    for description in cve.get("descriptions", []):
         if description.get("lang") == "en":
             return str(description.get("value", "")).strip()
     return ""
 
 
-def cvss_score(cve: dict[str, Any]) -> float | None:
+def cvss_info(cve: dict[str, Any]) -> tuple[float | None, str]:
+    """Return (score, vector), preferring v4.0, then v3.1, v3.0, v2."""
     metrics = cve.get("metrics", {})
-    for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
-        entries = metrics.get(key, [])
-        if entries:
-            data = entries[0].get("cvssData", {})
-            value = data.get("baseScore")
-            if value is not None:
-                return float(value)
-    return None
+    for key in CVSS_KEYS:
+        entries = metrics.get(key) or []
+        if not entries:
+            continue
+        ordered = sorted(entries, key=lambda entry: entry.get("type") != "Primary")
+        data = ordered[0].get("cvssData", {})
+        score = data.get("baseScore")
+        if score is not None:
+            return float(score), str(data.get("vectorString", ""))
+    return None, ""
+
+
+def cvss_score(cve: dict[str, Any]) -> float | None:
+    return cvss_info(cve)[0]
+
+
+def attack_summary(vector: str) -> str:
+    """Plain-language exploitability hints from a CVSS vector string."""
+    parts = dict(piece.split(":", 1) for piece in vector.split("/") if ":" in piece)
+    notes: list[str] = []
+    if parts.get("AV") == "N":
+        notes.append("remotely exploitable")
+    if parts.get("PR") == "N" or parts.get("Au") == "N":
+        notes.append("no authentication")
+    if parts.get("UI") == "N":
+        notes.append("no user interaction")
+    if not notes:
+        return ""
+    text = ", ".join(notes)
+    return text[0].upper() + text[1:]
 
 
 def cve_url(cve_id: str) -> str:
     return f"https://nvd.nist.gov/vuln/detail/{cve_id}"
 
 
-def request_json(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+# --------------------------------------------------------------------------
+# Sources
+# --------------------------------------------------------------------------
+
+
+def request_json(
+    url: str,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: tuple[int, int] = (10, 60),
+) -> dict[str, Any]:
     try:
-        response = requests.get(
-            url,
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            timeout=(10, 30),
-        )
+        response = SESSION.get(url, params=params, headers=headers, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
     except (requests.RequestException, ValueError) as exc:
@@ -267,91 +476,108 @@ def request_json(url: str, params: dict[str, Any] | None = None) -> dict[str, An
     return payload
 
 
-def fetch_nvd(
+def nvd_advisories(
+    item: dict[str, Any],
     products: Sequence[Product],
-    start: datetime,
-    api_key: str | None,
+    cutoff: datetime,
 ) -> list[Advisory]:
-    params: dict[str, Any] = {
-        "pubStartDate": nvd_timestamp(start),
-        "pubEndDate": nvd_timestamp(datetime.now(timezone.utc)),
-        "resultsPerPage": 2000,
-    }
-    headers = {"User-Agent": USER_AGENT}
-    if api_key:
-        headers["apiKey"] = api_key
-    try:
-        response = requests.get(
-            NVD_URL,
-            params=params,
-            headers=headers,
-            timeout=(10, 60),
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise SourceError(f"NVD: {exc}") from exc
-
+    cve = item.get("cve", {})
+    cve_id = str(cve.get("id", "")).strip()
+    if not cve_id or cve.get("vulnStatus") == "Rejected":
+        return []
+    published = parse_timestamp(cve.get("published"))
+    if published < cutoff:
+        return []
+    summary = english_description(cve)
+    score, vector = cvss_info(cve)
+    if score is not None and score < EPSS_RESCUE_MIN_CVSS:
+        return []
+    text = f"{cve_id} {summary}"
     advisories: list[Advisory] = []
-    for item in payload.get("vulnerabilities", []):
-        cve = item.get("cve", {})
-        cve_id = str(cve.get("id", "")).strip()
-        if not cve_id:
+    for product in products:
+        match = match_product(
+            product,
+            text,
+            cve.get("configurations", []),
+            allow_keywords=not product.require_cpe,
+        )
+        if not match.affected:
             continue
-        title = cve_id
-        summary = english_description(cve)
-        score = cvss_score(cve)
-        text = f"{cve_id} {summary}"
-        published = parse_timestamp(cve.get("published"))
-        for product in products:
-            match = match_product(product, text, cve.get("configurations", []))
-            if not match.affected:
-                continue
-            if score is not None and score < 7.0:
-                continue
-            advisories.append(
-                Advisory(
-                    identifier=cve_id,
-                    title=title,
-                    product=product.name,
-                    cvss=score,
-                    published=published,
-                    summary=summary or "No summary supplied by NVD.",
-                    url=cve_url(cve_id),
-                    source="NVD",
-                    verify_installed_package=product.name
-                    in {"Apache HTTP Server", "MySQL", "MariaDB", "PHP"},
-                )
+        advisories.append(
+            Advisory(
+                identifier=cve_id,
+                title=cve_id,
+                product=product.name,
+                cvss=score,
+                published=published,
+                summary=summary or "No summary supplied by NVD.",
+                url=cve_url(cve_id),
+                source="NVD",
+                verify_installed_package=product.verify_package,
+                vector=vector,
+                fixed_in=match.fixed_in,
+                service=product.service,
             )
+        )
     return advisories
 
 
-def fetch_kev(
+def fetch_nvd(
     products: Sequence[Product],
     start: datetime,
+    end: datetime,
+    api_key: str | None,
 ) -> list[Advisory]:
+    """Fetch CVEs modified in the window, so rescored CVEs are seen again."""
+    watched = [product for product in products if not product.kev_only]
+    if not watched:
+        return []
+    if end - start > NVD_MAX_WINDOW:
+        logging.warning("NVD window exceeds 119 days; clamping to the most recent 119")
+        start = end - NVD_MAX_WINDOW
+    headers = {"apiKey": api_key} if api_key else {}
+    delay = 0.7 if api_key else 6.5  # NVD: 50 req/30s with a key, 5 without.
+    params: dict[str, Any] = {
+        "lastModStartDate": nvd_timestamp(start),
+        "lastModEndDate": nvd_timestamp(end),
+        "resultsPerPage": 2000,
+        "startIndex": 0,
+    }
+    cutoff = end - timedelta(days=MAX_CVE_AGE_DAYS)
+    advisories: list[Advisory] = []
+    while True:
+        payload = request_json(NVD_URL, params=dict(params), headers=headers)
+        vulnerabilities = payload.get("vulnerabilities", []) or []
+        for item in vulnerabilities:
+            advisories.extend(nvd_advisories(item, watched, cutoff))
+        params["startIndex"] += len(vulnerabilities)
+        total = int(payload.get("totalResults", 0) or 0)
+        if not vulnerabilities or params["startIndex"] >= total:
+            break
+        _sleep(delay)
+    return advisories
+
+
+def fetch_kev(products: Sequence[Product], start: datetime) -> list[Advisory]:
     payload = request_json(KEV_URL)
+    # KEV dates carry no time of day, so look back a full day and let dedup
+    # discard repeats. Comparing against the exact last-run time would miss
+    # entries added later on the same day.
+    earliest = (start - timedelta(days=1)).date()
     advisories: list[Advisory] = []
     for item in payload.get("vulnerabilities", []):
         cve_id = str(item.get("cveID", "")).strip()
         if not cve_id:
             continue
         date_added = parse_timestamp(item.get("dateAdded"))
-        if date_added < start:
+        if date_added.date() < earliest:
             continue
         summary = str(item.get("shortDescription", "")).strip()
-        text = " ".join(
-            (
-                cve_id,
-                str(item.get("vendorProject", "")),
-                str(item.get("product", "")),
-                str(item.get("vulnerabilityName", "")),
-                summary,
-            )
-        )
+        # Match on vendor and product names only; descriptions mention
+        # unrelated products too often.
+        names = f"{item.get('vendorProject', '')} {item.get('product', '')}"
         for product in products:
-            match = match_product(product, text, [])
-            if not match.affected:
+            if not match_product(product, names, []).affected:
                 continue
             advisories.append(
                 Advisory(
@@ -364,20 +590,19 @@ def fetch_kev(
                     url=cve_url(cve_id),
                     source="CISA KEV",
                     in_kev=True,
-                    verify_installed_package=product.name
-                    in {"Apache HTTP Server", "MySQL", "MariaDB", "PHP"},
+                    verify_installed_package=product.verify_package,
+                    service=product.service,
                 )
             )
     return advisories
 
 
 def entry_timestamp(entry: Any) -> datetime:
-    for key in ("published", "updated", "created"):
+    for key in ("published_parsed", "updated_parsed", "created_parsed"):
         value = getattr(entry, key, None)
         if value:
             try:
-                parsed = datetime(*value[:6], tzinfo=timezone.utc)
-                return parsed
+                return datetime(*value[:6], tzinfo=timezone.utc)
             except (TypeError, ValueError):
                 continue
     return datetime.now(timezone.utc)
@@ -385,112 +610,283 @@ def entry_timestamp(entry: Any) -> datetime:
 
 def stable_identifier(entry: Any, url: str, title: str) -> str:
     raw = str(getattr(entry, "id", "") or getattr(entry, "guid", "") or url or title)
-    if raw.startswith("CVE-"):
+    if raw.upper().startswith("CVE-"):
         return raw.upper()
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def fetch_vendor_feeds(
-    products: Sequence[Product],
-    start: datetime,
+def fetch_vendor_feed(
+    product: Product, feed_url: str, start: datetime
 ) -> list[Advisory]:
-    advisories: list[Advisory] = []
-    security_words = ("security", "vulnerab", "urgent", "patch", "cve")
-    for product in products:
-        for feed_url in product.feeds:
-            try:
-                response = requests.get(
-                    feed_url,
-                    headers={"User-Agent": USER_AGENT},
-                    timeout=(10, 30),
-                )
-                response.raise_for_status()
-                feed = feedparser.parse(response.content)
-                if feed.bozo and not feed.entries:
-                    raise SourceError(f"{product.name} feed: {feed.bozo_exception}")
-            except (requests.RequestException, SourceError) as exc:
-                raise SourceError(f"{product.name} feed {feed_url}: {exc}") from exc
+    try:
+        response = SESSION.get(feed_url, timeout=(10, 30))
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise SourceError(f"{product.name} feed {feed_url}: {exc}") from exc
+    feed = feedparser.parse(response.content)
+    if feed.bozo and not feed.entries:
+        raise SourceError(f"{product.name} feed {feed_url}: {feed.bozo_exception}")
 
-            for entry in feed.entries:
-                title = html.unescape(str(getattr(entry, "title", "")).strip())
-                summary = html.unescape(
-                    re.sub(
-                        "<[^>]+>",
-                        " ",
-                        str(getattr(entry, "summary", "") or getattr(entry, "description", "")),
-                    )
-                )
-                summary = re.sub(r"\s+", " ", summary).strip()
-                published = entry_timestamp(entry)
-                if published < start:
-                    continue
-                text = f"{title} {summary}".lower()
-                if not any(word in text for word in security_words):
-                    continue
-                url = str(getattr(entry, "link", "") or feed_url)
-                identifier = stable_identifier(entry, url, title)
-                advisories.append(
-                    Advisory(
-                        identifier=identifier,
-                        title=title or f"{product.name} security advisory",
-                        product=product.name,
-                        cvss=None,
-                        published=published,
-                        summary=summary or "Vendor labels this release as security/urgent.",
-                        url=url,
-                        source=f"{product.name} vendor feed",
-                        vendor_security=True,
-                        verify_installed_package=product.name
-                        in {"Apache HTTP Server", "MySQL", "MariaDB", "PHP"},
-                    )
-                )
+    advisories: list[Advisory] = []
+    for entry in feed.entries:
+        title = html.unescape(str(getattr(entry, "title", "")).strip())
+        raw_summary = str(
+            getattr(entry, "summary", "") or getattr(entry, "description", "")
+        )
+        summary = html.unescape(re.sub("<[^>]+>", " ", raw_summary))
+        summary = re.sub(r"\s+", " ", summary).strip()
+        published = entry_timestamp(entry)
+        if published < start:
+            continue
+        if not SECURITY_PATTERN.search(f"{title} {summary}"):
+            continue
+        url = str(getattr(entry, "link", "") or feed_url)
+        advisories.append(
+            Advisory(
+                identifier=stable_identifier(entry, url, title),
+                title=title or f"{product.name} security advisory",
+                product=product.name,
+                cvss=None,
+                published=published,
+                summary=summary or "Vendor labels this release as security/urgent.",
+                url=url,
+                source=f"{product.name} vendor feed",
+                vendor_security=True,
+                verify_installed_package=product.verify_package,
+                service=product.service,
+            )
+        )
     return advisories
 
 
-class DedupStore:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(path)
-        try:
-            self.connection.execute("PRAGMA journal_mode=WAL")
-            self.connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS seen (
-                    key TEXT PRIMARY KEY,
-                    seen_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS source_state (
-                    source TEXT PRIMARY KEY,
-                    last_success TEXT,
-                    failures INTEGER NOT NULL DEFAULT 0,
-                    failure_notified INTEGER NOT NULL DEFAULT 0
-                );
-                """
+def build_sources(
+    products: Sequence[Product], nvd_api_key: str | None
+) -> list[Source]:
+    """One source per feed, so a broken feed cannot hide the others."""
+    sources: list[Source] = []
+    for product in products:
+        for feed_url in product.feeds:
+            sources.append(
+                Source(
+                    f"vendor feed: {product.name} ({feed_url})",
+                    lambda start, end, p=product, u=feed_url: fetch_vendor_feed(
+                        p, u, start
+                    ),
+                )
             )
+    sources.append(Source("CISA KEV", lambda start, end: fetch_kev(products, start)))
+    sources.append(
+        Source("NVD", lambda start, end: fetch_nvd(products, start, end, nvd_api_key))
+    )
+    return sources
+
+
+# --------------------------------------------------------------------------
+# Enrichment and filtering
+# --------------------------------------------------------------------------
+
+
+def fetch_epss(cve_ids: Iterable[str]) -> dict[str, float]:
+    """Best-effort exploit-probability lookup; failures never block alerts."""
+    ids = sorted({value.upper() for value in cve_ids if value.upper().startswith("CVE-")})
+    scores: dict[str, float] = {}
+    for offset in range(0, len(ids), 50):
+        batch = ids[offset : offset + 50]
+        try:
+            payload = request_json(
+                EPSS_URL, params={"cve": ",".join(batch)}, timeout=(10, 30)
+            )
+        except SourceError as exc:
+            logging.warning("EPSS lookup failed, continuing without it: %s", exc)
+            return scores
+        for row in payload.get("data", []) or []:
+            try:
+                scores[str(row["cve"]).upper()] = float(row["epss"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return scores
+
+
+def enrich_epss(advisories: Sequence[Advisory]) -> list[Advisory]:
+    scores = fetch_epss(advisory.identifier for advisory in advisories)
+    return [
+        replace(advisory, epss=scores.get(advisory.identifier.upper()))
+        for advisory in advisories
+    ]
+
+
+def qualifies(advisory: Advisory) -> bool:
+    """The alert rule: KEV, vendor-urgent, CVSS 7+, or likely-exploited CVSS 4+.
+
+    Unscored CVEs are held back. NVD lists them again when it scores them, and
+    the KEV and vendor paths cover anything actively exploited in the meantime.
+    """
+    if advisory.in_kev or advisory.vendor_security:
+        return True
+    if advisory.cvss is None:
+        return False
+    if advisory.cvss >= CVSS_THRESHOLD:
+        return True
+    return (
+        advisory.epss is not None
+        and advisory.epss >= EPSS_RESCUE_THRESHOLD
+        and advisory.cvss >= EPSS_RESCUE_MIN_CVSS
+    )
+
+
+def screen(advisories: Sequence[Advisory]) -> list[Advisory]:
+    if not advisories:
+        return []
+    return [advisory for advisory in enrich_epss(advisories) if qualifies(advisory)]
+
+
+def advisory_key(advisory: Advisory) -> str:
+    return f"{advisory.identifier}:{advisory.product}".lower()
+
+
+def merge_advisories(advisories: Iterable[Advisory]) -> list[Advisory]:
+    """Combine NVD and KEV records of the same CVE and product into one."""
+    merged: dict[str, Advisory] = {}
+    for advisory in advisories:
+        key = advisory_key(advisory)
+        current = merged.get(key)
+        if current is None:
+            merged[key] = advisory
+            continue
+        scores = [s for s in (current.cvss, advisory.cvss) if s is not None]
+        epss = [s for s in (current.epss, advisory.epss) if s is not None]
+        known = current.source.split(" + ")
+        source = (
+            current.source
+            if advisory.source in known
+            else f"{current.source} + {advisory.source}"
+        )
+        merged[key] = replace(
+            current,
+            title=advisory.title if current.title == current.identifier else current.title,
+            cvss=max(scores) if scores else None,
+            epss=max(epss) if epss else None,
+            vector=current.vector or advisory.vector,
+            in_kev=current.in_kev or advisory.in_kev,
+            vendor_security=current.vendor_security or advisory.vendor_security,
+            source=source,
+            fixed_in=tuple(dict.fromkeys(current.fixed_in + advisory.fixed_in)),
+            summary=max(current.summary, advisory.summary, key=len),
+            published=min(current.published, advisory.published),
+        )
+    return list(merged.values())
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS seen (
+    key TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL,
+    cvss REAL,
+    in_kev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS source_state (
+    source TEXT PRIMARY KEY,
+    last_success TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
+    failure_notified INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+class DedupStore:
+    """SQLite state. Writes are batched; call commit() once a run has succeeded.
+
+    With read_only=True the database is copied into memory, so a dry run can
+    exercise every code path without touching seen.db.
+    """
+
+    def __init__(self, path: Path, read_only: bool = False) -> None:
+        self.path = path
+        self.read_only = read_only
+        if read_only:
+            self.connection = sqlite3.connect(":memory:")
+            if path.exists():
+                source = sqlite3.connect(path)
+                try:
+                    source.backup(self.connection)
+                finally:
+                    source.close()
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.connection = sqlite3.connect(path)
+        try:
+            if not read_only:
+                self.connection.execute("PRAGMA journal_mode=WAL")
+            self.connection.executescript(SCHEMA)
+            self._migrate()
             self.connection.commit()
         except Exception:
             self.connection.close()
             raise
 
+    def _migrate(self) -> None:
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(seen)")}
+        if "cvss" not in columns:
+            self.connection.execute("ALTER TABLE seen ADD COLUMN cvss REAL")
+        if "in_kev" not in columns:
+            self.connection.execute(
+                "ALTER TABLE seen ADD COLUMN in_kev INTEGER NOT NULL DEFAULT 0"
+            )
+
     def close(self) -> None:
         self.connection.close()
 
+    def commit(self) -> None:
+        self.connection.commit()
+
     def advisory_key(self, advisory: Advisory) -> str:
-        return f"{advisory.identifier}:{advisory.product}".lower()
+        return advisory_key(advisory)
+
+    def classify(self, advisory: Advisory) -> tuple[str, str]:
+        """Return ('new'|'seen'|'update', reason)."""
+        row = self.connection.execute(
+            "SELECT cvss, in_kev FROM seen WHERE key = ?", (advisory_key(advisory),)
+        ).fetchone()
+        if row is None:
+            return "new", ""
+        previous_cvss, previous_kev = row
+        if advisory.in_kev and not previous_kev:
+            return "update", "Now listed in CISA KEV (actively exploited)"
+        if (
+            previous_cvss is not None
+            and advisory.cvss is not None
+            and previous_cvss < CRITICAL_THRESHOLD <= advisory.cvss
+        ):
+            return (
+                "update",
+                f"CVSS raised from {previous_cvss:.1f} to {advisory.cvss:.1f} "
+                "(now Critical)",
+            )
+        return "seen", ""
 
     def has_seen(self, advisory: Advisory) -> bool:
-        row = self.connection.execute(
-            "SELECT 1 FROM seen WHERE key = ?", (self.advisory_key(advisory),)
-        ).fetchone()
-        return row is not None
+        return self.classify(advisory)[0] != "new"
 
     def mark_seen(self, advisory: Advisory) -> None:
         self.connection.execute(
-            "INSERT OR IGNORE INTO seen(key, seen_at) VALUES (?, ?)",
-            (self.advisory_key(advisory), datetime.now(timezone.utc).isoformat()),
+            """
+            INSERT INTO seen(key, seen_at, cvss, in_kev) VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                seen_at = excluded.seen_at,
+                cvss = COALESCE(excluded.cvss, seen.cvss),
+                in_kev = MAX(seen.in_kev, excluded.in_kev)
+            """,
+            (
+                advisory_key(advisory),
+                datetime.now(timezone.utc).isoformat(),
+                advisory.cvss,
+                int(advisory.in_kev),
+            ),
         )
-        self.connection.commit()
 
     def source_start(self, source: str) -> tuple[datetime, bool]:
         row = self.connection.execute(
@@ -500,7 +896,8 @@ class DedupStore:
             return datetime.now(timezone.utc) - timedelta(days=DEFAULT_LOOKBACK_DAYS), True
         return parse_timestamp(row[0]), False
 
-    def source_succeeded(self, source: str) -> None:
+    def source_succeeded(self, source: str, when: datetime | None = None) -> None:
+        stamp = (when or datetime.now(timezone.utc)).isoformat()
         self.connection.execute(
             """
             INSERT INTO source_state(source, last_success, failures, failure_notified)
@@ -510,9 +907,8 @@ class DedupStore:
                 failures = 0,
                 failure_notified = 0
             """,
-            (source, datetime.now(timezone.utc).isoformat()),
+            (source, stamp),
         )
-        self.connection.commit()
 
     def source_failed(self, source: str) -> tuple[int, bool]:
         self.connection.execute(
@@ -524,82 +920,186 @@ class DedupStore:
             """,
             (source,),
         )
-        self.connection.commit()
-        row = self.connection.execute(
+        failures, notified = self.connection.execute(
             "SELECT failures, failure_notified FROM source_state WHERE source = ?",
             (source,),
         ).fetchone()
-        failures, notified = row
         should_notify = failures >= SOURCE_FAILURE_THRESHOLD and not notified
         if should_notify:
             self.connection.execute(
                 "UPDATE source_state SET failure_notified = 1 WHERE source = ?",
                 (source,),
             )
-            self.connection.commit()
+        self.connection.commit()
         return failures, should_notify
 
 
-def format_advisory(advisory: Advisory) -> str:
-    cvss = f"CVSS {advisory.cvss:.1f}" if advisory.cvss is not None else "CVSS not scored"
-    kev = " | CISA KEV" if advisory.in_kev else ""
-    verify = (
-        " | Verify against your installed package before acting."
-        if advisory.verify_installed_package
-        else ""
-    )
+# --------------------------------------------------------------------------
+# Slack
+# --------------------------------------------------------------------------
+
+
+def slack_escape(text: str) -> str:
+    """Neutralize mrkdwn control characters so feeds cannot inject @channel or links."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def truncate(text: str, limit: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def safe_url(url: str) -> str:
+    if not url.lower().startswith(("https://", "http://")):
+        return ""
     return (
-        f"*{advisory.identifier} — {advisory.title}*\n"
-        f"{advisory.product} | {cvss} | "
-        f"{advisory.published.date().isoformat()} | {advisory.source}{kev}{verify}\n"
-        f"{advisory.summary}\n<{advisory.url}|Source>"
+        url.replace("<", "%3C").replace(">", "%3E").replace("|", "%7C").replace(" ", "%20")
     )
+
+
+def group_advisories(advisories: Sequence[Advisory]) -> list[list[Advisory]]:
+    """Group one CVE across products and order by urgency: KEV, then CVSS."""
+    groups: dict[str, list[Advisory]] = {}
+    for advisory in advisories:
+        groups.setdefault(advisory.identifier.lower(), []).append(advisory)
+
+    def priority(group: list[Advisory]) -> tuple[bool, float, str]:
+        return (
+            not any(item.in_kev for item in group),
+            -max((item.cvss or 0.0) for item in group),
+            group[0].identifier,
+        )
+
+    return sorted(groups.values(), key=priority)
+
+
+def format_group(group: Sequence[Advisory]) -> str:
+    first = group[0]
+    products = ", ".join(dict.fromkeys(item.product for item in group))
+    services = ", ".join(dict.fromkeys(item.service for item in group if item.service))
+    scores = [item.cvss for item in group if item.cvss is not None]
+    cvss = max(scores) if scores else None
+    epss_values = [item.epss for item in group if item.epss is not None]
+    epss = max(epss_values) if epss_values else None
+    in_kev = any(item.in_kev for item in group)
+    reasons = list(dict.fromkeys(item.update_reason for item in group if item.update_reason))
+    sources = ", ".join(
+        dict.fromkeys(part for item in group for part in item.source.split(" + "))
+    )
+    fixed = tuple(dict.fromkeys(value for item in group for value in item.fixed_in))
+    vector = next((item.vector for item in group if item.vector), "")
+    verify = any(item.verify_installed_package for item in group)
+
+    critical = in_kev or (cvss is not None and cvss >= CRITICAL_THRESHOLD)
+    emoji = "🔴" if critical else "🟠"
+    if first.title in ("", first.identifier):
+        heading = first.identifier
+    else:
+        heading = f"{first.identifier} — {truncate(first.title, TITLE_LIMIT)}"
+    prefix = "UPDATE: " if reasons else ""
+
+    meta = [products]
+    if services:
+        meta.append(f"Service: {services}")
+    if cvss is not None:
+        meta.append(f"CVSS {cvss:.1f}")
+    elif not in_kev:
+        meta.append("CVSS not scored")
+    if epss is not None:
+        meta.append(f"EPSS {epss * 100:.0f}%")
+    meta.append(first.published.date().isoformat())
+    meta.append(sources)
+    if in_kev and "CISA KEV" not in sources:
+        meta.append("CISA KEV")
+
+    lines = [f"{emoji} *{prefix}{slack_escape(heading)}*", slack_escape(" | ".join(meta))]
+    if reasons:
+        lines.append(f"_{slack_escape('; '.join(reasons))}_")
+    profile = attack_summary(vector)
+    if profile:
+        lines.append(f"Attack profile: {profile}.")
+    if fixed:
+        lines.append(f"Fixed in (per NVD ranges): {slack_escape(', '.join(fixed))}")
+    if verify:
+        lines.append("Verify against your installed package before acting.")
+    lines.append(slack_escape(truncate(first.summary, SUMMARY_LIMIT)))
+    link = safe_url(first.url)
+    if link:
+        lines.append(f"<{link}|Source>")
+    return "\n".join(lines)
+
+
+def format_advisory(advisory: Advisory) -> str:
+    return format_group([advisory])
 
 
 def slack_payload(advisories: Sequence[Advisory]) -> dict[str, Any]:
-    shown = advisories[:MAX_POSTS]
-    overflow = len(advisories) - len(shown)
+    groups = group_advisories(advisories)
+    shown = groups[:MAX_POSTS]
+    hidden = groups[MAX_POSTS:]
     blocks: list[dict[str, Any]] = [
-        {
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format_advisory(advisory),
-            },
-        }
-        for advisory in shown
+        {"type": "section", "text": {"type": "mrkdwn", "text": format_group(group)}}
+        for group in shown
     ]
-    if overflow:
-        ids = ", ".join(advisory.identifier for advisory in advisories[MAX_POSTS:])
+    if hidden:
+        ids = ", ".join(group[0].identifier for group in hidden)
         blocks.append(
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
                     "text": (
-                        f"*{overflow} additional advisory/advisories were not posted "
-                        f"to keep this alert quiet.*\nIDs: {ids}"
+                        f"*{len(hidden)} additional advisory/advisories were not "
+                        f"posted to keep this alert quiet.*\nIDs: {slack_escape(ids)}"
                     ),
                 },
             }
         )
     return {
-        "text": f"{len(advisories)} security advisory/advisories require review",
+        "text": f"{len(groups)} security advisory/advisories require review",
         "blocks": blocks,
     }
 
 
 def post_to_slack(webhook_url: str, payload: dict[str, Any]) -> None:
+    """Post with retries. Errors never include the webhook URL, which is a secret."""
+    last_error = "unknown error"
+    for attempt in range(SLACK_ATTEMPTS):
+        delay = 2.0 * (attempt + 1)
+        try:
+            response = SESSION.post(webhook_url, json=payload, timeout=(10, 30))
+        except requests.RequestException as exc:
+            last_error = type(exc).__name__
+        else:
+            if response.status_code == 200:
+                return
+            last_error = f"HTTP {response.status_code}"
+            if response.status_code == 429:
+                try:
+                    delay = min(float(response.headers.get("Retry-After", delay)), 60.0)
+                except ValueError:
+                    pass
+            elif response.status_code < 500:
+                break  # A client error will not fix itself.
+        if attempt < SLACK_ATTEMPTS - 1:
+            _sleep(delay)
+    raise RuntimeError(f"Slack webhook failed: {last_error}")
+
+
+def ping_heartbeat(url: str, success: bool) -> None:
+    """Tell a dead-man's-switch service (for example Healthchecks.io) we ran."""
+    target = url if success else url.rstrip("/") + "/fail"
     try:
-        response = requests.post(
-            webhook_url,
-            json=payload,
-            headers={"User-Agent": USER_AGENT},
-            timeout=(10, 30),
-        )
-        response.raise_for_status()
+        SESSION.get(target, timeout=(5, 10))
     except requests.RequestException as exc:
-        raise RuntimeError(f"Slack webhook failed: {exc}") from exc
+        logging.warning("heartbeat ping failed: %s", type(exc).__name__)
+
+
+# --------------------------------------------------------------------------
+# Run
+# --------------------------------------------------------------------------
 
 
 def run(
@@ -608,54 +1108,71 @@ def run(
     webhook_url: str | None,
     nvd_api_key: str | None,
     dry_run: bool,
+    include_seed: bool = False,
+    now: datetime | None = None,
 ) -> tuple[int, int]:
+    run_started = now or datetime.now(timezone.utc)
     fetched: list[Advisory] = []
     failures = 0
     source_failing: list[tuple[str, int]] = []
+    deferred: list[str] = []
+    seeded = 0
 
-    source_fetchers = (
-        ("vendor feeds", lambda start: fetch_vendor_feeds(products, start)),
-        ("CISA KEV", lambda start: fetch_kev(products, start)),
-        ("NVD", lambda start: fetch_nvd(products, start, nvd_api_key)),
-    )
-    for source, fetcher in source_fetchers:
-        start, is_first_run = store.source_start(source)
+    for source in build_sources(products, nvd_api_key):
+        start, first_run = store.source_start(source.name)
+        window_start = start if first_run else start - WINDOW_OVERLAP
         try:
-            advisories = fetcher(start)
-            store.source_succeeded(source)
-            if is_first_run:
-                for advisory in advisories:
-                    store.mark_seen(advisory)
-            else:
-                fetched.extend(advisories)
+            advisories = screen(source.fetch(window_start, run_started))
         except SourceError as exc:
             failures += 1
-            failure_count, should_notify = store.source_failed(source)
+            failure_count, should_notify = store.source_failed(source.name)
             logging.error("%s", exc)
-            source_failing.append((source, failure_count))
+            source_failing.append((source.name, failure_count))
             if should_notify and webhook_url and not dry_run:
-                post_to_slack(
-                    webhook_url,
-                    {
-                        "text": (
-                            f"secbot source alert: {source} has failed "
-                            f"{failure_count} consecutive runs."
-                        )
-                    },
-                )
+                try:
+                    post_to_slack(
+                        webhook_url,
+                        {
+                            "text": (
+                                f"secbot source alert: {source.name} has failed "
+                                f"{failure_count} consecutive runs."
+                            )
+                        },
+                    )
+                except RuntimeError as slack_exc:
+                    logging.error("%s", slack_exc)
+            continue
+
+        if first_run:
+            # Seed silently, and record the window now so a later Slack outage
+            # cannot cause this source to be seeded a second time.
+            if include_seed and dry_run:
+                fetched.extend(advisories)
+            else:
+                for advisory in advisories:
+                    store.mark_seen(advisory)
+                seeded += len(advisories)
+            store.source_succeeded(source.name, run_started)
+            store.commit()
+        else:
+            fetched.extend(advisories)
+            deferred.append(source.name)
 
     unique: list[Advisory] = []
-    seen_keys: set[str] = set()
-    for advisory in fetched:
-        key = store.advisory_key(advisory)
-        if key in seen_keys or store.has_seen(advisory):
+    for advisory in merge_advisories(fetched):
+        status, reason = store.classify(advisory)
+        if status == "seen":
             continue
-        seen_keys.add(key)
+        if status == "update":
+            advisory = replace(advisory, update_reason=reason)
         unique.append(advisory)
 
     if dry_run:
-        for advisory in unique:
-            print(format_advisory(advisory))
+        for group in group_advisories(unique):
+            print(format_group(group))
+            print()
+        if seeded:
+            print(f"First run: would silently seed {seeded} existing advisory/advisories.")
         if source_failing:
             print(
                 "Source failures: "
@@ -669,9 +1186,42 @@ def run(
             raise RuntimeError("SLACK_WEBHOOK_URL is required for a live run")
         post_to_slack(webhook_url, slack_payload(unique))
 
+    # Only now, with Slack having accepted the message, advance the windows and
+    # record what was sent. A failed post above leaves everything to be retried.
     for advisory in unique:
         store.mark_seen(advisory)
+    for name in deferred:
+        store.source_succeeded(name, run_started)
+    store.commit()
     return len(unique), failures
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+
+@contextmanager
+def single_instance(path: Path) -> Iterator[None]:
+    """Prevent overlapping runs from writing the database at the same time."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "w", encoding="utf-8")
+    try:
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except BlockingIOError as exc:
+            raise AlreadyRunning("another secbot run is already in progress") from exc
+        except OSError as exc:
+            if fcntl is None:
+                raise AlreadyRunning("another secbot run is already in progress") from exc
+            raise
+        yield
+    finally:
+        handle.close()
 
 
 def configure_logging(path: Path) -> None:
@@ -681,40 +1231,71 @@ def configure_logging(path: Path) -> None:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[
             logging.StreamHandler(),
-            logging.FileHandler(path, encoding="utf-8"),
+            RotatingFileHandler(
+                path, maxBytes=1_000_000, backupCount=5, encoding="utf-8"
+            ),
         ],
+        force=True,
     )
 
 
-def parse_args() -> argparse.Namespace:
+def close_logging() -> None:
+    """Close file handlers so temporary log paths can be removed on Windows."""
+    for handler in list(logging.root.handlers):
+        if isinstance(handler, logging.FileHandler):
+            handler.close()
+            logging.root.removeHandler(handler)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print alerts without posting; never writes seen.db",
+    )
+    parser.add_argument(
+        "--include-seed",
+        action="store_true",
+        help="with --dry-run, show first-run advisories as if they were alerts",
+    )
     parser.add_argument("--config", type=Path, default=Path("products.yaml"))
     parser.add_argument("--db", type=Path, default=Path("seen.db"))
     parser.add_argument("--log", type=Path, default=Path("secbot.log"))
+    parser.add_argument("--lock", type=Path, default=Path("secbot.lock"))
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
     configure_logging(args.log)
     load_env(args.env_file)
+    heartbeat = os.getenv("HEARTBEAT_URL") if not args.dry_run else None
     try:
-        products = load_products(args.config)
-        store = DedupStore(args.db)
-        try:
-            count, failures = run(
-                products=products,
-                store=store,
-                webhook_url=os.getenv("SLACK_WEBHOOK_URL"),
-                nvd_api_key=os.getenv("NVD_API_KEY"),
-                dry_run=args.dry_run,
-            )
-        finally:
-            store.close()
-    except (OSError, ValueError, RuntimeError) as exc:
+        with single_instance(args.lock):
+            products = load_products(args.config)
+            store = DedupStore(args.db, read_only=args.dry_run)
+            try:
+                count, failures = run(
+                    products=products,
+                    store=store,
+                    webhook_url=os.getenv("SLACK_WEBHOOK_URL"),
+                    nvd_api_key=os.getenv("NVD_API_KEY"),
+                    dry_run=args.dry_run,
+                    include_seed=args.include_seed,
+                )
+            finally:
+                store.close()
+    except AlreadyRunning as exc:
+        logging.warning("%s; skipping this run", exc)
+        close_logging()
+        return 0
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         logging.error("%s", exc)
+        if heartbeat:
+            ping_heartbeat(heartbeat, success=False)
+        close_logging()
         return 1
 
     logging.info(
@@ -722,6 +1303,9 @@ def main() -> int:
         count,
         failures,
     )
+    if heartbeat:
+        ping_heartbeat(heartbeat, success=True)
+    close_logging()
     return 0
 
 

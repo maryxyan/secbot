@@ -1,0 +1,25 @@
+[Unit]
+Description=secbot security advisory monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=secbot
+Group=secbot
+WorkingDirectory=/opt/secbot
+ExecStart=/opt/secbot/.venv/bin/python /opt/secbot/secbot.py
+TimeoutStartSec=600
+
+# Hardening: the bot only needs the network and its own directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/secbot
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
