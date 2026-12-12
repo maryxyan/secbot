@@ -1,0 +1,91 @@
+products:
+  - name: WHMCS
+    cpe:
+      - "cpe:2.3:a:whmcs:whmcs:"
+    keywords:
+      - WHMCS
+
+  - name: cPanel/WHM
+    cpe:
+      - "cpe:2.3:a:cpanel:cpanel:"
+    keywords:
+      - cPanel
+      - WHM
+
+  - name: Plesk
+    cpe:
+      - "cpe:2.3:a:plesk:plesk:"
+    keywords:
+      - Plesk
+
+  - name: DirectAdmin
+    cpe:
+      - "cpe:2.3:a:directadmin:directadmin:"
+    keywords:
+      - DirectAdmin
+
+  - name: CloudLinux
+    cpe:
+      - "cpe:2.3:o:cloudlinux:cloudlinux:"
+    keywords:
+      - CloudLinux
+
+  - name: Imunify360
+    cpe:
+      - "cpe:2.3:a:cloudlinux:imunify360:"
+    keywords:
+      - Imunify360
+
+  - name: LiteSpeed
+    cpe:
+      - "cpe:2.3:a:litespeedtech:litespeed_web_server:"
+    keywords:
+      - LiteSpeed
+
+  - name: Softaculous
+    cpe:
+      - "cpe:2.3:a:softaculous:softaculous:"
+    keywords:
+      - Softaculous
+
+  - name: PHP
+    cpe:
+      - "cpe:2.3:a:php:php:"
+    keywords:
+      - PHP
+    branches:
+      - "8.2"
+      - "8.3"
+      - "8.4"
+      - "8.5"
+    feeds:
+      - https://www.php.net/feed.atom
+
+  - name: Apache HTTP Server
+    cpe:
+      - "cpe:2.3:a:apache:http_server:"
+    keywords:
+      - Apache HTTP Server
+      - Apache HTTPD
+    branches:
+      - "2.4"
+
+  - name: MySQL
+    cpe:
+      - "cpe:2.3:a:oracle:mysql:"
+    keywords:
+      - MySQL
+    branches:
+      - "8.4"
+      - "9.0"
+
+  - name: MariaDB
+    cpe:
+      - "cpe:2.3:a:mariadb:mariadb:"
+    keywords:
+      - MariaDB
+    branches:
+      - "10.6"
+      - "10.11"
+      - "11.4"
+      - "11.8"
