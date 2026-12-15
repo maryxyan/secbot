@@ -31,8 +31,37 @@ Verify against your installed package before acting.
 | 🔴 CVSS 9.0+ | 72 hours |
 | 🟠 CVSS 7.0-8.9 | 7 days |
 
-Acknowledge with a ✅ reaction when someone owns it, and reply in the thread when it is
-patched. Webhooks cannot create threads, so replies are manual.
+Acknowledge an alert with the Slack **Acknowledge** button when a Slack app is
+configured, or record it with:
+
+```bash
+.venv/bin/python secbot.py --acknowledge CVE-2026-1001 --acknowledged-by alice
+```
+
+The button records acknowledgment when the Slack app's Interactivity Request URL is
+configured to the secbot endpoint below. Replies and threads remain manual.
+
+## Review exposure and source coverage
+
+Run `.venv/bin/python secbot.py --status` for tracked unacknowledged alerts, ordered
+with KEV/Critical items first. The list is an acknowledgment queue; it does not prove
+that a host is still exposed or that remediation is complete. Use
+`.venv/bin/python secbot.py --coverage` to review which matching methods and vendor
+feeds are configured per product.
+
+## Reminders and Slack button callbacks
+
+The optional Slack callback listener uses Slack request signing verification. Keep it
+behind an HTTPS reverse proxy and expose only `/slack/actions`. Run it as a separate
+service using the same `.env` and `seen.db` as the scheduled job. Schedule
+`.venv/bin/python secbot.py --remind` daily; it posts unacknowledged KEV/CVSS 7+ CVEs
+older than `REMINDER_AGE_HOURS` (default 24) to `SLACK_CHANNEL_ID`.
+
+## Per-server inventory
+
+Copy `inventory.yaml.example` to `inventory.yaml`, then list installed product
+branches for each server. Without an inventory file, secbot retains the
+`products.yaml` branch configuration.
 
 ## Add or change a product
 

@@ -70,12 +70,20 @@ command as the `secbot` user, for example
 ```bash
 .venv/bin/python secbot.py --dry-run                  # preview, posts nothing
 .venv/bin/python secbot.py --dry-run --include-seed   # also show first-run items
+.venv/bin/python secbot.py --status                   # tracked and unacknowledged alerts
+.venv/bin/python secbot.py --coverage                 # product source coverage
+.venv/bin/python secbot.py --check-config             # validate config and explain coverage
 .venv/bin/python secbot.py                            # live run
 ```
 
 **A dry run never writes `seen.db`.** It works on an in-memory copy, so you can run it
 as often as you like. On the very first run each source is seeded silently (nothing old
 is posted); `--include-seed` shows what would have been seeded.
+
+Alerts include a direct source link, affected servers (when inventory is configured),
+fixed versions where known, and a suggested response step. `--status` lists unacknowledged
+records by urgency. The local DB tracks acknowledgments, not remediation; close out
+retired records by archiving/re-seeding state according to the runbook.
 
 ## Configuration
 
@@ -96,6 +104,24 @@ The file is validated on startup: unknown fields, duplicate names, malformed CPE
 prefixes and non-https feeds stop the run with a clear message instead of silently
 matching nothing. Thresholds (`CVSS_THRESHOLD`, `EPSS_RESCUE_THRESHOLD`,
 `MAX_POSTS`, `MAX_CVE_AGE_DAYS`) are constants at the top of `secbot.py`.
+`--coverage` identifies configured CPE, keyword, KEV-only and vendor-feed methods; it
+does not certify that a vendor feed is complete. Add only vendor URLs that the vendor
+documents as security advisory feeds, then review them with `--dry-run`.
+
+### Slack acknowledgments and reminders
+
+Set `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, and `SLACK_CHANNEL_ID` in `.env`.
+Enable Interactivity in the Slack app and point its Request URL to
+`https://your-host/slack/actions` (terminate HTTPS at a reverse proxy). Run the handler
+as a separate service with access to the same database:
+
+```bash
+.venv/bin/python secbot.py --ack-server --ack-host 127.0.0.1 --ack-port 8080
+```
+
+Schedule `.venv/bin/python secbot.py --remind` daily. It posts KEV or CVSS 7+ alerts
+that remain unacknowledged after `REMINDER_AGE_HOURS` (default 24) to
+`SLACK_CHANNEL_ID`. Slack app scopes need `chat:write` and the bot must be in the channel.
 
 ## Reliability
 
@@ -139,16 +165,33 @@ curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabi
 - **Backports.** CloudLinux, cPanel EasyApache and distro packages are often patched
   without a version bump, so "Fixed in" is a hint and not proof. Check the package
   changelog.
-- **Version filtering uses the branches in `products.yaml`**, not the versions on each
-  server.
 - **Cisco IOS XE and NX-OS** have a high CVE volume and many CVEs are for features
   you may not use. Watch the noise for a week and tune.
 
+## Per-server inventory
+
+Copy `inventory.yaml.example` to `inventory.yaml` and list the products and versions
+installed on each server. When inventory is present, NVD and vendor data is filtered
+to those exact product entries and Slack reports the matching server names. The
+CVE.org fallback only labels servers when its affected-version data overlaps their
+installed versions.
+
+```bash
+cp inventory.yaml.example inventory.yaml
+.venv/bin/python secbot.py --dry-run --inventory inventory.yaml
+```
+
+## Acknowledgments
+
+When `SLACK_BOT_TOKEN` is configured, Slack alerts include an **Acknowledge** button.
+The button requires a Slack app Interactivity endpoint to call
+`secbot.py --acknowledge CVE-ID --acknowledged-by USER-ID`. Acknowledgments can also
+be recorded directly from the command line.
+
 ## Roadmap
 
-Not built yet, in rough priority order: per-server `inventory.yaml` so alerts match real
-installed versions; vendor feeds for cPanel, WHMCS, CloudLinux/Imunify360, LiteSpeed,
-Softaculous and Cisco PSIRT (add the verified URLs under each product's `feeds`);
-acknowledge buttons and reminders via a Slack app; a CVE.org/Vulnrichment fallback
-when NVD is down; splitting sources into plugin modules; a notifier interface for
-email or PagerDuty. See `docs/RUNBOOK.md` for operations.
+Remaining roadmap: verified security feeds for WHMCS, CloudLinux/Imunify360,
+Softaculous and Cisco PSIRT; richer alert lifecycle tracking (resolve/close as well as
+acknowledge); and notifier adapters for email or PagerDuty. cPanel/WHM and LiteSpeed
+RSS feeds, Slack callbacks and scheduled reminders are now supported. See
+`docs/RUNBOOK.md` for operations.

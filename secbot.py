@@ -10,6 +10,8 @@ except ImportError:
     fcntl = None
     import msvcrt
 import hashlib
+import hmac
+import json
 import html
 import logging
 import os
@@ -17,6 +19,8 @@ import re
 import sqlite3
 import sys
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -37,6 +41,7 @@ KEV_URL = (
     "known_exploited_vulnerabilities.json"
 )
 EPSS_URL = "https://api.first.org/data/v1/epss"
+CVEORG_URL = "https://cveawg.mitre.org/api/cve"
 USER_AGENT = "secbot/2.0 (+security-advisory-monitor)"
 
 MAX_POSTS = 10
@@ -110,6 +115,17 @@ class Product:
 
 
 @dataclass(frozen=True)
+class Server:
+    name: str
+    products: dict[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class Inventory:
+    servers: tuple[Server, ...] = ()
+
+
+@dataclass(frozen=True)
 class Advisory:
     identifier: str
     title: str
@@ -127,6 +143,7 @@ class Advisory:
     fixed_in: tuple[str, ...] = ()
     service: str = ""
     update_reason: str = ""
+    servers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -236,6 +253,50 @@ def load_products(path: Path) -> tuple[Product, ...]:
             )
         )
     return tuple(products)
+
+
+def load_inventory(path: Path) -> Inventory:
+    """Load optional per-server product versions.
+
+    Supported shape:
+      servers:
+        - name: web-01
+          products:
+            PHP: ["8.3", "8.4"]
+    """
+    if not path.exists():
+        return Inventory()
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw_servers = data.get("servers")
+    if not isinstance(raw_servers, list):
+        raise ValueError("inventory.yaml must contain a servers list")
+
+    servers: list[Server] = []
+    names: set[str] = set()
+    for item in raw_servers:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ValueError("each inventory server requires a name")
+        name = item["name"].strip()
+        if not name or name.lower() in names:
+            raise ValueError(f"inventory server name {name!r} is missing or duplicated")
+        names.add(name.lower())
+        raw_products = item.get("products")
+        if not isinstance(raw_products, dict):
+            raise ValueError(f"{name}: products must be a mapping")
+        products: dict[str, tuple[str, ...]] = {}
+        for product_name, versions in raw_products.items():
+            if not isinstance(product_name, str) or not isinstance(versions, list):
+                raise ValueError(f"{name}: products must map names to lists of versions")
+            if not all(isinstance(version, str) for version in versions):
+                raise ValueError(f"{name}: {product_name} versions must be strings")
+            for version in versions:
+                if not BRANCH_PATTERN.match(version):
+                    raise ValueError(
+                        f"{name}: {product_name} version {version!r} must look like 8.3"
+                    )
+            products[product_name] = tuple(versions)
+        servers.append(Server(name=name, products=products))
+    return Inventory(servers=tuple(servers))
 
 
 # --------------------------------------------------------------------------
@@ -476,10 +537,179 @@ def request_json(
     return payload
 
 
+def fetch_cveorg_fallback(
+    cve_ids: Iterable[str],
+    products: Sequence[Product],
+    inventory: Inventory | None = None,
+) -> list[Advisory]:
+    """Best-effort CVE.org lookup for KEV/NVD identifiers after NVD fails.
+
+    CVE.org provides the CVE record, including CNA summaries and affected
+    products. It is an enrichment fallback, not a discovery feed: identifiers
+    still come from KEV or from records already known to secbot.
+    """
+    advisories: list[Advisory] = []
+    for cve_id in sorted({value.upper() for value in cve_ids if value.upper().startswith("CVE-")}):
+        try:
+            payload = request_json(
+                f"{CVEORG_URL}/{cve_id}",
+                timeout=(10, 30),
+            )
+        except SourceError as exc:
+            logging.warning("CVE.org fallback failed for %s: %s", cve_id, exc)
+            continue
+        metadata = payload.get("cveMetadata", {}) or {}
+        containers = payload.get("containers", {}) or {}
+        cna = containers.get("cna", {}) or {}
+        descriptions = cna.get("descriptions", []) or []
+        summary = next(
+            (
+                str(description.get("value", "")).strip()
+                for description in descriptions
+                if description.get("lang") == "en"
+            ),
+            "",
+        )
+        published = parse_timestamp(
+            metadata.get("datePublished")
+            or metadata.get("dateUpdated")
+        )
+        metrics = cna.get("metrics", []) or []
+        score: float | None = None
+        vector = ""
+        for metric in metrics:
+            for key in (
+                "cvssV4_0",
+                "cvssV3_1",
+                "cvssV31",
+                "cvssV3_0",
+                "cvssV30",
+                "cvssV2_0",
+                "cvssV2",
+            ):
+                data = metric.get(key)
+                if isinstance(data, dict) and data.get("baseScore") is not None:
+                    score = float(data["baseScore"])
+                    vector = str(data.get("vectorString", ""))
+                    break
+            if score is not None:
+                break
+        affected_entries = [
+            affected
+            for affected in cna.get("affected", []) or []
+            if isinstance(affected, dict)
+        ]
+        affected_text = " ".join(
+            f"{affected.get('vendor', '')} {affected.get('product', '')}"
+            for affected in affected_entries
+        )
+        text = f"{cve_id} {summary} {affected_text}"
+        for product in products:
+            if inventory is not None and inventory.servers:
+                watched = [
+                    (replace(product, branches=server.products[product.name]), server.name)
+                    for server in inventory.servers
+                    if product.name in server.products
+                ]
+                if not watched:
+                    continue
+            else:
+                watched = [(product, "")]
+
+            matching_servers: list[str] = []
+            affected = False
+            for watched_product, server_name in watched:
+                matching_entries = [
+                    entry
+                    for entry in affected_entries
+                    if match_product(
+                        watched_product,
+                        f"{entry.get('vendor', '')} {entry.get('product', '')}",
+                        [],
+                        allow_keywords=True,
+                    ).affected
+                ]
+                if watched_product.branches:
+                    if not any(
+                        cveorg_versions_overlap(entry, watched_product.branches)
+                        for entry in matching_entries
+                    ):
+                        continue
+                elif not match_product(
+                    watched_product,
+                    text,
+                    [],
+                    allow_keywords=not watched_product.require_cpe,
+                ).affected:
+                    continue
+                affected = True
+                if server_name:
+                    matching_servers.append(server_name)
+            if not affected:
+                continue
+            advisories.append(
+                Advisory(
+                    identifier=cve_id,
+                    title=cve_id,
+                    product=product.name,
+                    cvss=score,
+                    published=published,
+                    summary=summary or "No summary supplied by CVE.org.",
+                    url=f"https://www.cve.org/CVERecord?id={cve_id}",
+                    source="CVE.org",
+                    verify_installed_package=product.verify_package,
+                    vector=vector,
+                    service=product.service,
+                    servers=tuple(dict.fromkeys(matching_servers)),
+                )
+            )
+    return advisories
+
+
+def cveorg_versions_overlap(
+    affected: dict[str, Any], branches: Sequence[str]
+) -> bool:
+    """Match inventory branches only when CVE.org supplies an affected range."""
+    versions = affected.get("versions", []) or []
+    for version_info in versions:
+        if not isinstance(version_info, dict) or version_info.get("status") != "affected":
+            continue
+        version = version_info.get("version")
+        if not isinstance(version, str):
+            continue
+        if version in {"*", "-"}:
+            return True
+        end_excluding = version_info.get("lessThan")
+        end_including = version_info.get("lessThanOrEqual")
+        if end_excluding or end_including:
+            if any(
+                branch_overlaps(
+                    branch,
+                    start_including=version,
+                    end_including=end_including,
+                    end_excluding=end_excluding,
+                )
+                for branch in branches
+            ):
+                return True
+        elif any(version_in_branch(version, branch) for branch in branches):
+            return True
+    return False
+
+
+def fetch_cveorg(
+    cve_ids: Iterable[str],
+    products: Sequence[Product],
+    inventory: Inventory | None = None,
+) -> list[Advisory]:
+    return fetch_cveorg_fallback(cve_ids, products, inventory)
+
+
 def nvd_advisories(
     item: dict[str, Any],
     products: Sequence[Product],
     cutoff: datetime,
+    inventory: Inventory | None = None,
 ) -> list[Advisory]:
     cve = item.get("cve", {})
     cve_id = str(cve.get("id", "")).strip()
@@ -495,13 +725,33 @@ def nvd_advisories(
     text = f"{cve_id} {summary}"
     advisories: list[Advisory] = []
     for product in products:
-        match = match_product(
-            product,
-            text,
-            cve.get("configurations", []),
-            allow_keywords=not product.require_cpe,
-        )
-        if not match.affected:
+        watched = [(product, "")]
+        if inventory is not None and inventory.servers:
+            watched = []
+            for server in inventory.servers:
+                versions = server.products.get(product.name)
+                if versions is not None:
+                    watched.append((replace(product, branches=versions), server.name))
+            if not watched:
+                continue
+        fixed: tuple[str, ...] = ()
+        affected = False
+        server_names: tuple[str, ...] = ()
+        matching_servers: list[str] = []
+        for server_product, server_name in watched:
+            match = match_product(
+                server_product,
+                text,
+                cve.get("configurations", []),
+                allow_keywords=not server_product.require_cpe,
+            )
+            if match.affected:
+                affected = True
+                fixed = tuple(dict.fromkeys(fixed + match.fixed_in))
+                if server_name:
+                    matching_servers.append(server_name)
+        server_names = tuple(dict.fromkeys(matching_servers))
+        if not affected:
             continue
         advisories.append(
             Advisory(
@@ -515,8 +765,9 @@ def nvd_advisories(
                 source="NVD",
                 verify_installed_package=product.verify_package,
                 vector=vector,
-                fixed_in=match.fixed_in,
+                fixed_in=fixed,
                 service=product.service,
+                servers=server_names,
             )
         )
     return advisories
@@ -527,6 +778,7 @@ def fetch_nvd(
     start: datetime,
     end: datetime,
     api_key: str | None,
+    inventory: Inventory | None = None,
 ) -> list[Advisory]:
     """Fetch CVEs modified in the window, so rescored CVEs are seen again."""
     watched = [product for product in products if not product.kev_only]
@@ -549,7 +801,7 @@ def fetch_nvd(
         payload = request_json(NVD_URL, params=dict(params), headers=headers)
         vulnerabilities = payload.get("vulnerabilities", []) or []
         for item in vulnerabilities:
-            advisories.extend(nvd_advisories(item, watched, cutoff))
+            advisories.extend(nvd_advisories(item, watched, cutoff, inventory))
         params["startIndex"] += len(vulnerabilities)
         total = int(payload.get("totalResults", 0) or 0)
         if not vulnerabilities or params["startIndex"] >= total:
@@ -660,9 +912,14 @@ def fetch_vendor_feed(
 
 
 def build_sources(
-    products: Sequence[Product], nvd_api_key: str | None
+    products: Sequence[Product],
+    nvd_api_key: str | None,
+    inventory: Inventory | None = None,
 ) -> list[Source]:
     """One source per feed, so a broken feed cannot hide the others."""
+    from sources.nvd import plugin as nvd_plugin
+    from sources.kev import plugin as kev_plugin
+
     sources: list[Source] = []
     for product in products:
         for feed_url in product.feeds:
@@ -674,9 +931,21 @@ def build_sources(
                     ),
                 )
             )
-    sources.append(Source("CISA KEV", lambda start, end: fetch_kev(products, start)))
     sources.append(
-        Source("NVD", lambda start, end: fetch_nvd(products, start, end, nvd_api_key))
+        Source(
+            "CISA KEV",
+            lambda start, end: kev_plugin["fetch"](
+                products, start, end, inventory=inventory
+            ),
+        )
+    )
+    sources.append(
+        Source(
+            "NVD",
+            lambda start, end: nvd_plugin["fetch"](
+                products, start, end, nvd_api_key, inventory
+            ),
+        )
     )
     return sources
 
@@ -744,6 +1013,17 @@ def advisory_key(advisory: Advisory) -> str:
     return f"{advisory.identifier}:{advisory.product}".lower()
 
 
+def print_safe(text: str = "", file: Any = None) -> None:
+    """Print text without failing on terminals with a legacy encoding."""
+    stream = file or sys.stdout
+    try:
+        stream.write(text + "\n")
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, "backslashreplace").decode(encoding)
+        stream.write(safe + "\n")
+
+
 def merge_advisories(advisories: Iterable[Advisory]) -> list[Advisory]:
     """Combine NVD and KEV records of the same CVE and product into one."""
     merged: dict[str, Advisory] = {}
@@ -786,7 +1066,11 @@ CREATE TABLE IF NOT EXISTS seen (
     key TEXT PRIMARY KEY,
     seen_at TEXT NOT NULL,
     cvss REAL,
-    in_kev INTEGER NOT NULL DEFAULT 0
+    in_kev INTEGER NOT NULL DEFAULT 0,
+    acknowledged_at TEXT,
+    acknowledged_by TEXT,
+    notified INTEGER NOT NULL DEFAULT 0,
+    servers TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS source_state (
     source TEXT PRIMARY KEY,
@@ -836,6 +1120,14 @@ class DedupStore:
             self.connection.execute(
                 "ALTER TABLE seen ADD COLUMN in_kev INTEGER NOT NULL DEFAULT 0"
             )
+        if "acknowledged_at" not in columns:
+            self.connection.execute("ALTER TABLE seen ADD COLUMN acknowledged_at TEXT")
+        if "acknowledged_by" not in columns:
+            self.connection.execute("ALTER TABLE seen ADD COLUMN acknowledged_by TEXT")
+        if "notified" not in columns:
+            self.connection.execute("ALTER TABLE seen ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
+        if "servers" not in columns:
+            self.connection.execute("ALTER TABLE seen ADD COLUMN servers TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.connection.close()
@@ -871,22 +1163,56 @@ class DedupStore:
     def has_seen(self, advisory: Advisory) -> bool:
         return self.classify(advisory)[0] != "new"
 
-    def mark_seen(self, advisory: Advisory) -> None:
+    def mark_seen(self, advisory: Advisory, notified: bool = False) -> None:
         self.connection.execute(
             """
-            INSERT INTO seen(key, seen_at, cvss, in_kev) VALUES (?, ?, ?, ?)
+            INSERT INTO seen(key, seen_at, cvss, in_kev, notified, servers) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
                 seen_at = excluded.seen_at,
                 cvss = COALESCE(excluded.cvss, seen.cvss),
-                in_kev = MAX(seen.in_kev, excluded.in_kev)
+                in_kev = MAX(seen.in_kev, excluded.in_kev),
+                notified = MAX(seen.notified, excluded.notified),
+                servers = CASE WHEN excluded.servers = '' THEN seen.servers ELSE excluded.servers END
             """,
             (
                 advisory_key(advisory),
                 datetime.now(timezone.utc).isoformat(),
                 advisory.cvss,
                 int(advisory.in_kev),
+                int(notified),
+                json.dumps(advisory.servers),
             ),
         )
+
+    def acknowledge(self, cve_id: str, by: str = "cli") -> int:
+        """Acknowledge all seen product records for a CVE."""
+        stamp = datetime.now(timezone.utc).isoformat()
+        cursor = self.connection.execute(
+            """
+            UPDATE seen
+            SET acknowledged_at = COALESCE(acknowledged_at, ?),
+                acknowledged_by = COALESCE(acknowledged_by, ?)
+            WHERE lower(substr(key, 1, instr(key || ':', ':') - 1)) = lower(?)
+            """,
+            (stamp, by, cve_id),
+        )
+        self.connection.commit()
+        return cursor.rowcount
+
+    def open_alerts(self) -> list[tuple[str, str, float | None, int, str | None, str | None, str]]:
+        return list(self.connection.execute(
+            "SELECT key, seen_at, cvss, in_kev, acknowledged_at, acknowledged_by, servers "
+            "FROM seen WHERE notified = 1 ORDER BY in_kev DESC, cvss DESC, seen_at"
+        ))
+
+    def due_reminders(self, age_hours: int) -> list[str]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=age_hours)).isoformat()
+        rows = self.connection.execute(
+            "SELECT key FROM seen WHERE notified = 1 AND acknowledged_at IS NULL AND seen_at <= ? "
+            "AND (in_kev = 1 OR cvss >= ?) ORDER BY in_kev DESC, cvss DESC",
+            (cutoff, CVSS_THRESHOLD),
+        )
+        return [row[0].split(":", 1)[0].upper() for row in rows]
 
     def source_start(self, source: str) -> tuple[datetime, bool]:
         row = self.connection.execute(
@@ -991,6 +1317,7 @@ def format_group(group: Sequence[Advisory]) -> str:
     fixed = tuple(dict.fromkeys(value for item in group for value in item.fixed_in))
     vector = next((item.vector for item in group if item.vector), "")
     verify = any(item.verify_installed_package for item in group)
+    servers = ", ".join(dict.fromkeys(server for item in group for server in item.servers))
 
     critical = in_kev or (cvss is not None and cvss >= CRITICAL_THRESHOLD)
     emoji = "🔴" if critical else "🟠"
@@ -1003,6 +1330,8 @@ def format_group(group: Sequence[Advisory]) -> str:
     meta = [products]
     if services:
         meta.append(f"Service: {services}")
+    if servers:
+        meta.append(f"Servers: {servers}")
     if cvss is not None:
         meta.append(f"CVSS {cvss:.1f}")
     elif not in_kev:
@@ -1022,6 +1351,10 @@ def format_group(group: Sequence[Advisory]) -> str:
         lines.append(f"Attack profile: {profile}.")
     if fixed:
         lines.append(f"Fixed in (per NVD ranges): {slack_escape(', '.join(fixed))}")
+    if fixed:
+        lines.append("Action: upgrade to a fixed release, then verify the installed package and service health.")
+    else:
+        lines.append("Action: review the vendor advisory, confirm exposure, and apply the vendor's mitigation or patch.")
     if verify:
         lines.append("Verify against your installed package before acting.")
     lines.append(slack_escape(truncate(first.summary, SUMMARY_LIMIT)))
@@ -1035,14 +1368,35 @@ def format_advisory(advisory: Advisory) -> str:
     return format_group([advisory])
 
 
-def slack_payload(advisories: Sequence[Advisory]) -> dict[str, Any]:
+def slack_payload(
+    advisories: Sequence[Advisory],
+    acknowledge_buttons: bool = False,
+) -> dict[str, Any]:
     groups = group_advisories(advisories)
     shown = groups[:MAX_POSTS]
     hidden = groups[MAX_POSTS:]
-    blocks: list[dict[str, Any]] = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": format_group(group)}}
-        for group in shown
-    ]
+    blocks: list[dict[str, Any]] = []
+    for group in shown:
+        blocks.append(
+            {"type": "section", "text": {"type": "mrkdwn", "text": format_group(group)}}
+        )
+        if acknowledge_buttons:
+            cve_id = group[0].identifier
+            blocks.append(
+                {
+                    "type": "actions",
+                    "block_id": f"secbot_ack:{cve_id}",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Acknowledge"},
+                            "style": "primary",
+                            "action_id": "secbot_acknowledge",
+                            "value": cve_id,
+                        }
+                    ],
+                }
+            )
     if hidden:
         ids = ", ".join(group[0].identifier for group in hidden)
         blocks.append(
@@ -1110,6 +1464,7 @@ def run(
     dry_run: bool,
     include_seed: bool = False,
     now: datetime | None = None,
+    inventory: Inventory | None = None,
 ) -> tuple[int, int]:
     run_started = now or datetime.now(timezone.utc)
     fetched: list[Advisory] = []
@@ -1118,7 +1473,7 @@ def run(
     deferred: list[str] = []
     seeded = 0
 
-    for source in build_sources(products, nvd_api_key):
+    for source in build_sources(products, nvd_api_key, inventory):
         start, first_run = store.source_start(source.name)
         window_start = start if first_run else start - WINDOW_OVERLAP
         try:
@@ -1158,6 +1513,23 @@ def run(
             fetched.extend(advisories)
             deferred.append(source.name)
 
+    nvd_failed = any(name == "NVD" for name, _ in source_failing)
+    if nvd_failed:
+        known_ids = {
+            advisory.identifier
+            for advisory in fetched
+            if advisory.identifier.upper().startswith("CVE-")
+        }
+        if known_ids:
+            from sources.cveorg import plugin as cveorg_plugin
+
+            fallback = cveorg_plugin["fetch"](
+                known_ids,
+                products,
+                inventory,
+            )
+            fetched.extend(fallback)
+
     unique: list[Advisory] = []
     for advisory in merge_advisories(fetched):
         status, reason = store.classify(advisory)
@@ -1169,12 +1541,14 @@ def run(
 
     if dry_run:
         for group in group_advisories(unique):
-            print(format_group(group))
-            print()
+            print_safe(format_group(group))
+            print_safe()
         if seeded:
-            print(f"First run: would silently seed {seeded} existing advisory/advisories.")
+            print_safe(
+                f"First run: would silently seed {seeded} existing advisory/advisories."
+            )
         if source_failing:
-            print(
+            print_safe(
                 "Source failures: "
                 + ", ".join(f"{name} ({count})" for name, count in source_failing),
                 file=sys.stderr,
@@ -1184,12 +1558,18 @@ def run(
     if unique:
         if not webhook_url:
             raise RuntimeError("SLACK_WEBHOOK_URL is required for a live run")
-        post_to_slack(webhook_url, slack_payload(unique))
+        acknowledge_buttons = bool(
+            os.getenv("SLACK_BOT_TOKEN") and os.getenv("SLACK_SIGNING_SECRET")
+        )
+        post_to_slack(
+            webhook_url,
+            slack_payload(unique, acknowledge_buttons=acknowledge_buttons),
+        )
 
     # Only now, with Slack having accepted the message, advance the windows and
     # record what was sent. A failed post above leaves everything to be retried.
-    for advisory in unique:
-        store.mark_seen(advisory)
+        for advisory in unique:
+            store.mark_seen(advisory, notified=True)
     for name in deferred:
         store.source_succeeded(name, run_started)
     store.commit()
@@ -1264,7 +1644,128 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log", type=Path, default=Path("secbot.log"))
     parser.add_argument("--lock", type=Path, default=Path("secbot.lock"))
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
+    parser.add_argument(
+        "--inventory",
+        type=Path,
+        default=Path("inventory.yaml"),
+        help="optional per-server product inventory",
+    )
+    parser.add_argument(
+        "--acknowledge",
+        metavar="CVE-ID",
+        help="record acknowledgment for a CVE",
+    )
+    parser.add_argument(
+        "--acknowledged-by",
+        default="cli",
+        help="name or Slack user recorded for --acknowledge",
+    )
+    parser.add_argument("--status", action="store_true", help="summarize tracked advisories and acknowledgments")
+    parser.add_argument("--coverage", action="store_true", help="report configured product source coverage")
+    parser.add_argument("--check-config", action="store_true", help="validate config and explain product match rules")
+    parser.add_argument("--ack-server", action="store_true", help="run the Slack Interactivity endpoint")
+    parser.add_argument("--remind", action="store_true", help="post due unacknowledged high-priority reminders")
+    parser.add_argument("--ack-host", default="127.0.0.1")
+    parser.add_argument("--ack-port", type=int, default=8080)
     return parser.parse_args(argv)
+
+
+def report_coverage(products: Sequence[Product]) -> None:
+    print_safe("Product coverage:")
+    for product in products:
+        methods = []
+        if product.cpe_prefixes:
+            methods.append("NVD CPE")
+        if product.keywords and not product.require_cpe:
+            methods.append("keyword fallback")
+        if product.feeds:
+            methods.append(f"{len(product.feeds)} vendor feed(s)")
+        if product.kev_only:
+            methods.append("KEV only")
+        branch_note = f"; branches: {', '.join(product.branches)}" if product.branches else "; all versions"
+        keyword_note = " (unanalyzed CVEs only)" if product.keywords and not product.require_cpe else ""
+        if product.require_cpe:
+            keyword_note = " (keyword fallback disabled)"
+        print_safe(f"- {product.name}: {', '.join(methods) or 'no sources'}{keyword_note}{branch_note}")
+
+
+def report_status(store: DedupStore) -> None:
+    rows = store.open_alerts()
+    open_rows = [row for row in rows if not row[4]]
+    acknowledged = len(rows) - len(open_rows)
+    critical = sum(bool(row[3]) or (row[2] is not None and row[2] >= CRITICAL_THRESHOLD) for row in open_rows)
+    print_safe(f"Tracked product advisories: {len(rows)} | unacknowledged: {len(open_rows)} | acknowledged: {acknowledged} | KEV/Critical open: {critical}")
+    for key, seen_at, cvss, kev, ack_at, ack_by, servers_json in open_rows:
+        score = "KEV" if kev else (f"CVSS {cvss:.1f}" if cvss is not None else "unscored")
+        try:
+            server_names = ", ".join(json.loads(servers_json))
+        except (ValueError, TypeError):
+            server_names = ""
+        suffix = f" | servers: {server_names}" if server_names else ""
+        print_safe(f"- {key.upper()} | {score} | first seen {seen_at}{suffix}")
+
+
+def send_reminders(store: DedupStore) -> int:
+    token = os.getenv("SLACK_BOT_TOKEN", "")
+    channel = os.getenv("SLACK_CHANNEL_ID", "")
+    if not token or not channel:
+        raise ValueError("SLACK_BOT_TOKEN and SLACK_CHANNEL_ID are required for --remind")
+    try:
+        age_hours = max(1, int(os.getenv("REMINDER_AGE_HOURS", "24")))
+    except ValueError as exc:
+        raise ValueError("REMINDER_AGE_HOURS must be an integer") from exc
+    cves = list(dict.fromkeys(store.due_reminders(age_hours)))
+    if not cves:
+        print_safe("No unacknowledged high-priority advisories are due for a reminder.")
+        return 0
+    response = SESSION.post(
+        "https://slack.com/api/chat.postMessage",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"channel": channel, "text": "Reminder: acknowledge or resolve these security alerts: " + ", ".join(cves)},
+        timeout=(10, 30),
+    )
+    response.raise_for_status()
+    if not response.json().get("ok"):
+        raise RuntimeError("Slack reminder failed")
+    return len(cves)
+
+
+class SlackAckHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        if self.path != "/slack/actions":
+            self.send_error(404)
+            return
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        secret = os.getenv("SLACK_SIGNING_SECRET", "").encode()
+        timestamp = self.headers.get("X-Slack-Request-Timestamp", "")
+        signature = self.headers.get("X-Slack-Signature", "")
+        if not secret or not timestamp.isdigit() or abs(time.time() - int(timestamp)) > 300:
+            self.send_error(401)
+            return
+        expected = "v0=" + hmac.new(secret, b"v0:" + timestamp.encode() + b":" + raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            self.send_error(401)
+            return
+        try:
+            payload = json.loads(parse_qs(raw.decode()).get("payload", [""])[0])
+            action = payload["actions"][0]
+            if action.get("action_id") != "secbot_acknowledge":
+                raise ValueError("unsupported action")
+            db_path = Path(os.getenv("SECBOT_DB", "seen.db"))
+            store = DedupStore(db_path)
+            try:
+                store.acknowledge(action["value"], payload.get("user", {}).get("id", "slack"))
+            finally:
+                store.close()
+        except (ValueError, KeyError, json.JSONDecodeError):
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Acknowledged")
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        logging.info("Slack action endpoint: " + fmt, *args)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1272,9 +1773,60 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(args.log)
     load_env(args.env_file)
     heartbeat = os.getenv("HEARTBEAT_URL") if not args.dry_run else None
+    if args.ack_server:
+        if not os.getenv("SLACK_SIGNING_SECRET"):
+            logging.error("SLACK_SIGNING_SECRET is required for --ack-server")
+            close_logging()
+            return 1
+        os.environ["SECBOT_DB"] = str(args.db)
+        try:
+            HTTPServer((args.ack_host, args.ack_port), SlackAckHandler).serve_forever()
+        except OSError as exc:
+            logging.error("cannot start acknowledgment endpoint: %s", exc)
+            close_logging()
+            return 1
     try:
         with single_instance(args.lock):
+            if args.acknowledge:
+                store = DedupStore(args.db)
+                try:
+                    updated = store.acknowledge(
+                        args.acknowledge.upper(),
+                        args.acknowledged_by,
+                    )
+                    logging.info(
+                        "acknowledged %s across %d record(s)",
+                        args.acknowledge.upper(),
+                        updated,
+                    )
+                finally:
+                    store.close()
+                close_logging()
+                return 0
             products = load_products(args.config)
+            if args.coverage or args.check_config:
+                report_coverage(products)
+                if args.coverage or args.check_config:
+                    close_logging()
+                    return 0
+            if args.remind:
+                store = DedupStore(args.db)
+                try:
+                    sent = send_reminders(store)
+                finally:
+                    store.close()
+                logging.info("reminded about %d advisory/advisories", sent)
+                close_logging()
+                return 0
+            if args.status:
+                store = DedupStore(args.db, read_only=True)
+                try:
+                    report_status(store)
+                finally:
+                    store.close()
+                close_logging()
+                return 0
+            inventory = load_inventory(args.inventory)
             store = DedupStore(args.db, read_only=args.dry_run)
             try:
                 count, failures = run(
@@ -1284,6 +1836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     nvd_api_key=os.getenv("NVD_API_KEY"),
                     dry_run=args.dry_run,
                     include_seed=args.include_seed,
+                    inventory=inventory,
                 )
             finally:
                 store.close()

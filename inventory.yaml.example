@@ -1,0 +1,7 @@
+servers:
+  - name: web-01
+    products:
+      PHP: ["8.3", "8.4"]
+      Apache HTTP Server: ["2.4"]
+      OpenSSH: ["9"]
+

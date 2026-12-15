@@ -592,6 +592,162 @@ class RunTests(unittest.TestCase):
                 store.close()
 
 
+class InventoryFallbackAckTests(unittest.TestCase):
+    def test_load_inventory_validates_server_products(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inventory.yaml"
+            path.write_text(
+                "servers:\n"
+                "  - name: web-01\n"
+                "    products:\n"
+                "      PHP: [\"8.3\", \"8.4\"]\n",
+                encoding="utf-8",
+            )
+            inventory = secbot.load_inventory(path)
+            self.assertEqual(inventory.servers[0].name, "web-01")
+            self.assertEqual(inventory.servers[0].products["PHP"], ("8.3", "8.4"))
+
+    def test_inventory_filters_nvd_versions_and_labels_servers(self) -> None:
+        inventory = secbot.Inventory(
+            servers=(
+                secbot.Server("web-01", {"PHP": ("8.3",)}),
+                secbot.Server("web-02", {"PHP": ("8.5",)}),
+            )
+        )
+        item = {
+            "cve": {
+                "id": "CVE-2026-1001",
+                "published": "2026-12-10T00:00:00Z",
+                "descriptions": [{"lang": "en", "value": "PHP vulnerability"}],
+                "metrics": {},
+                "configurations": [
+                    {
+                        "cpeMatch": [
+                            {
+                                "criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*",
+                                "vulnerable": True,
+                                "versionEndExcluding": "8.4",
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        advisories = secbot.nvd_advisories(
+            item,
+            (product(),),
+            datetime(2025, 1, 1, tzinfo=timezone.utc),
+            inventory,
+        )
+        self.assertEqual(len(advisories), 1)
+        self.assertEqual(advisories[0].servers, ("web-01",))
+
+    def test_acknowledge_button_is_opt_in(self) -> None:
+        plain = secbot.slack_payload([advisory()])
+        self.assertFalse(any(block["type"] == "actions" for block in plain["blocks"]))
+        interactive = secbot.slack_payload([advisory()], acknowledge_buttons=True)
+        action = next(block for block in interactive["blocks"] if block["type"] == "actions")
+        self.assertEqual(action["elements"][0]["action_id"], "secbot_acknowledge")
+
+    def test_cli_acknowledge_updates_seen_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = secbot.DedupStore(Path(directory) / "seen.db")
+            try:
+                store.mark_seen(advisory())
+                self.assertEqual(store.acknowledge("CVE-2026-0001", "alice"), 1)
+                row = store.connection.execute(
+                    "SELECT acknowledged_by FROM seen WHERE key = ?",
+                    (secbot.advisory_key(advisory()),),
+                ).fetchone()
+                self.assertEqual(row[0], "alice")
+            finally:
+                store.close()
+
+    def test_cveorg_fallback_parses_record(self) -> None:
+        payload = {
+            "cveMetadata": {
+                "cveId": "CVE-2026-1001",
+                "datePublished": "2026-12-10T00:00:00Z",
+            },
+            "containers": {
+                "cna": {
+                    "descriptions": [{"lang": "en", "value": "PHP remote code execution"}],
+                    "affected": [{"vendor": "PHP", "product": "PHP"}],
+                    "metrics": [
+                        {"cvssV31": {"baseScore": 9.8, "vectorString": "CVSS:3.1/AV:N"}}
+                    ],
+                }
+            },
+        }
+        with patch.object(secbot, "request_json", return_value=payload):
+            result = secbot.fetch_cveorg_fallback(["CVE-2026-1001"], (product(),))
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].source, "CVE.org")
+        self.assertEqual(result[0].cvss, 9.8)
+
+    def test_cveorg_fallback_filters_inventory_by_affected_version(self) -> None:
+        inventory = secbot.Inventory(
+            servers=(
+                secbot.Server("web-83", {"PHP": ("8.3",)}),
+                secbot.Server("web-85", {"PHP": ("8.5",)}),
+            )
+        )
+        payload = {
+            "cveMetadata": {"datePublished": "2026-12-10T00:00:00Z"},
+            "containers": {
+                "cna": {
+                    "affected": [
+                        {
+                            "vendor": "PHP",
+                            "product": "PHP",
+                            "versions": [
+                                {
+                                    "version": "8.3.0",
+                                    "lessThan": "8.4.0",
+                                    "status": "affected",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            },
+        }
+        with patch.object(secbot, "request_json", return_value=payload):
+            result = secbot.fetch_cveorg_fallback(
+                ["CVE-2026-1001"], (product(),), inventory
+            )
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].servers, ("web-83",))
+
+    def test_cveorg_fallback_skips_unknown_inventory_versions(self) -> None:
+        inventory = secbot.Inventory(
+            servers=(secbot.Server("web-83", {"PHP": ("8.3",)}),)
+        )
+        payload = {
+            "cveMetadata": {"datePublished": "2026-12-10T00:00:00Z"},
+            "containers": {
+                "cna": {
+                    "affected": [
+                        {"vendor": "PHP", "product": "PHP", "versions": []}
+                    ]
+                }
+            },
+        }
+        with patch.object(secbot, "request_json", return_value=payload):
+            result = secbot.fetch_cveorg_fallback(
+                ["CVE-2026-1001"], (product(),), inventory
+            )
+        self.assertEqual(result, [])
+
+    def test_source_plugins_are_discoverable(self) -> None:
+        import sources
+
+        self.assertEqual(
+            {item["name"] for item in sources.PLUGINS},
+            {"NVD", "CISA KEV", "vendor feeds", "CVE.org"},
+        )
+
+
 class SlackTests(unittest.TestCase):
     def test_caps_posts_and_adds_overflow_summary(self) -> None:
         advisories = [advisory(f"CVE-2026-{n:04d}") for n in range(12)]
@@ -665,6 +821,23 @@ class SlackTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
+    def test_safe_print_replaces_unencodable_terminal_characters(self) -> None:
+        class AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+            def write(self, value: str) -> int:
+                try:
+                    value.encode(self.encoding)
+                except UnicodeEncodeError:
+                    raise UnicodeEncodeError(
+                        self.encoding, value, 0, 1, "character not encodable"
+                    )
+                return super().write(value)
+
+        stream = AsciiStream()
+        secbot.print_safe("🔴 alert", stream)
+        self.assertIn(r"\U0001f534", stream.getvalue())
+
     def test_second_instance_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             lock = Path(directory) / "secbot.lock"

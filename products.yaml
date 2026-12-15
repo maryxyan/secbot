@@ -28,6 +28,8 @@ products:
     keywords:
       - cPanel
       - WHM
+    feeds:
+      - https://docs.cpanel.net/release-notes/release-notes/index.xml
 
   - name: Plesk
     service: Plesk hosting
@@ -104,6 +106,8 @@ products:
       - "cpe:2.3:a:litespeedtech:litespeed_web_server:"
     keywords:
       - LiteSpeed
+    feeds:
+      - "https://store.litespeedtech.com/store/index.php?rp=/announcements/rss"
 
   - name: PHP
     service: Web stack
